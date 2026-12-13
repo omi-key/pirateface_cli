@@ -70,7 +70,18 @@ def _verify(files, sums, revision):
     return [{"path": f["path"], "sha256": sums[f["path"]][0]} for f in files]
 
 
-def build(job, key, trackers, name=None, blocks=None, max_download_rate=None, *, saved=None, lease=None):
+def build(
+    job,
+    key,
+    trackers,
+    name=None,
+    blocks=None,
+    max_download_rate=None,
+    connections=source.CONNECTIONS,
+    *,
+    saved=None,
+    lease=None,
+):
     """Stream a job with piece checkpoints or file-boundary checkpoints."""
     repo, revision = job["repoId"], job["revision"]
     files = checkpoint.sorted_files(job["files"])
@@ -132,14 +143,16 @@ def build(job, key, trackers, name=None, blocks=None, max_download_rate=None, *,
 
     def opener(path):
         if not piece_checkpoints:
-            return source.open_file(repo, revision, path, on_read, on_end, rate_limiter, expected_size=sizes[path])
+            return source.open_file(
+                repo, revision, path, on_read, on_end, rate_limiter, expected_size=sizes[path], connections=connections
+            )
         if partial and partial["path"] == path:
             offset = partial["offset"]
             sha = ResumableSHA256.restore(bytes.fromhex(partial["sha256"]), offset)
         else:
             offset, sha = 0, ResumableSHA256()
         return source.open_file(
-            repo, revision, path, on_read, on_end, rate_limiter, offset, sha, expected_size=sizes[path]
+            repo, revision, path, on_read, on_end, rate_limiter, offset, sha, sizes[path], connections=connections
         )
 
     try:

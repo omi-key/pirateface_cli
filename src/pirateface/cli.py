@@ -45,6 +45,12 @@ def _download_rate(value):
     return _validate(value, float, lambda n: n > 0 and math.isfinite(n), "use a positive number of MB/s")
 
 
+def _connections(value):
+    from pirateface.work.source import MAX_CONNECTIONS
+
+    return _validate(value, int, lambda n: 1 <= n <= MAX_CONNECTIONS, f"use a whole number from 1 to {MAX_CONNECTIONS}")
+
+
 def _swarm_rate(value):
     """Decimal MB/s as libtorrent's bytes per second, refusing what libtorrent would silently clamp to unlimited."""
     try:
@@ -342,6 +348,13 @@ def _main():
         type=_download_rate,
         metavar="MB/s",
         help="per-process Hugging Face download rate in decimal MB/s (default: unlimited)",
+    )
+    w.add_argument(
+        "--connections",
+        type=_connections,
+        default=4,
+        metavar="N",
+        help="HTTP connections that fetch each file from Hugging Face at once, 1 to 8 (default 4)",
     )
     w.add_argument("-y", "--yes", action="store_true", help="skip the prompt; only on the user's explicit OK")
     fl = sub.add_parser(

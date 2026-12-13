@@ -104,14 +104,16 @@ def _step(args, loop, key, trackers, max_bytes, max_download_rate):
     backoff = loop.backoff
     try:
         if loop.pending:
-            listed = _resume_once(key, trackers, args.name, loop.pending, max_bytes, max_download_rate)
+            listed = _resume_once(
+                key, trackers, args.name, loop.pending, max_bytes, max_download_rate, args.connections
+            )
             if listed is None:
                 # The site answered, so the site is not unreachable: this saved lease cannot be kept
                 # (expired, refused, or not renewable). Reset the pause before asking for the next job.
                 return Outcome(NextAction.RETRY, LoopState(None, backoff.reset()))
             loop = LoopState(None, backoff)
         else:
-            listed = _work_once(key, trackers, args.name, max_bytes, max_download_rate)
+            listed = _work_once(key, trackers, args.name, max_bytes, max_download_rate, args.connections)
     except LeaseHeld as e:
         if args.once:
             sys.exit(f"error: {e}")
