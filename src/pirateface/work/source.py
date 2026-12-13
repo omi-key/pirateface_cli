@@ -90,35 +90,54 @@ def _checked(resp, path, start, end):
     return total
 
 
-def _open(url, headers, path, start, end, timeout, pause):
-    """(response, the file's full length) for bytes start..end. Retries the connection; a 4xx other than a
-    waitable one is raised at once, since retrying will not change it."""
-    headers = headers | {"Range": f"bytes={start}-{end}"}
-    last = None
-    for attempt in range(ATTEMPTS):
-        try:
-            resp = _http_open_request(url, timeout, headers=headers, policy=SAME_HOST_AUTH)
-        except urllib.error.HTTPError as e:
-            if e.code not in WAIT_FOR and 400 <= e.code < 500:  # 401/403/404: retrying won't change it
-                raise _Refused(f"{path}: Hugging Face refused the request ({e.code})") from e
-            last = e
-            if attempt < ATTEMPTS - 1:  # the last attempt has nothing left to wait for
-                pause(_wait(e, attempt))
-            continue
-        except (urllib.error.URLError, TimeoutError) as e:
-            last = e
-            if attempt < ATTEMPTS - 1:
-                pause(_backoff(attempt))
-            continue
-        try:
-            return resp, _checked(resp, path, start, end)
-        except WorkError:
-            resp.close()
-            raise
+def _open_once(url, headers, path, start, end, timeout):
+    """(response, the file's full length) from one request."""
+    resp = _http_open_request(url, timeout, headers=headers, policy=SAME_HOST_AUTH)
+    try:
+        return resp, _checked(resp, path, start, end)
+    except WorkError:
+        resp.close()
+        raise
+
+
+def _retry_delay(error, attempt, path):
+    """Seconds to wait before trying again. A 4xx other than a waitable one is raised, since retrying will not
+    change it."""
+    if not isinstance(error, urllib.error.HTTPError):
+        return _backoff(attempt)
+    if error.code not in WAIT_FOR and 400 <= error.code < 500:
+        raise _Refused(f"{path}: Hugging Face refused the request ({error.code})") from error
+    return _wait(error, attempt)
+
+
+def _gave_up(path, last):
+    """The error for a request that failed every attempt."""
     if isinstance(last, urllib.error.HTTPError) and last.code in WAIT_FOR:
         why = "is rate limiting this run" if last.code == 429 else "is temporarily unavailable"
-        raise WorkUnreachable(f"{path}: Hugging Face {why} ({last.code}) after {ATTEMPTS} attempts") from last
-    raise WorkUnreachable(f"could not open {path} on Hugging Face: {last}")
+        return WorkUnreachable(f"{path}: Hugging Face {why} ({last.code}) after {ATTEMPTS} attempts")
+    return WorkUnreachable(f"could not open {path} on Hugging Face: {last}")
+
+
+def _open(url, headers, path, start, end, timeout, pause):
+    """(response, the file's full length) for bytes start..end, retrying the connection."""
+    headers = headers | {"Range": f"bytes={start}-{end}"}
+    for attempt in range(ATTEMPTS):
+        try:
+            return _open_once(url, headers, path, start, end, timeout)
+        except (urllib.error.URLError, TimeoutError) as e:  # HTTPError is a URLError
+            last = e
+            delay = _retry_delay(e, attempt, path)
+            if attempt < ATTEMPTS - 1:  # the last attempt has nothing left to wait for
+                pause(delay)
+    raise _gave_up(path, last) from last
+
+
+def _read(resp):
+    """(the next chunk of resp, None), or (b"", the error that cut it short)."""
+    try:
+        return resp.read(CHUNK), None
+    except (OSError, http.client.HTTPException) as e:  # reset, timeout, IncompleteRead
+        return b"", e
 
 
 def _direct(url, resp, headers):
@@ -192,7 +211,7 @@ class Stream:
         return resp
 
     def _fetch(self, start, end):
-        """Bytes start..end of the file."""
+        """Bytes start..end of the file. A connection that drops is reopened where it stopped."""
         buf, drops, resp = bytearray(), 0, None
         try:
             while start + len(buf) <= end:
@@ -200,30 +219,33 @@ class Stream:
                     raise _Stopped
                 if resp is None:
                     resp = self._connect(start + len(buf), end)
-                error = None
-                try:
-                    part = resp.read(CHUNK)
-                except (OSError, http.client.HTTPException) as e:  # reset, timeout, IncompleteRead
-                    part, error = b"", e
+                part, error = _read(resp)
                 if part:
                     buf += part
                     drops = 0
-                    if self.rate_limiter is not None:
-                        self.rate_limiter.wait(len(part))
+                    self._throttle(len(part))
                     continue
-                drops += 1
-                if drops > ATTEMPTS:
-                    raise WorkUnreachable(
-                        f"{self.path}: the connection to Hugging Face kept dropping ({error or 'ended early'})"
-                    )
                 resp.close()
                 resp = None
-                if not isinstance(error, TimeoutError):
-                    self._pause(_backoff(drops))
+                drops += 1
+                self._after_drop(drops, error)
         finally:
             if resp is not None:
                 resp.close()
         return bytes(buf)
+
+    def _throttle(self, count):
+        if self.rate_limiter is not None:
+            self.rate_limiter.wait(count)
+
+    def _after_drop(self, drops, error):
+        """Give up after ATTEMPTS drops in a row; else wait before reopening, except after a stall."""
+        if drops > ATTEMPTS:
+            raise WorkUnreachable(
+                f"{self.path}: the connection to Hugging Face kept dropping ({error or 'ended early'})"
+            )
+        if not isinstance(error, TimeoutError):
+            self._pause(_backoff(drops))
 
     def _next_chunk(self):
         """The next span in file order, or None at the end of the file."""
