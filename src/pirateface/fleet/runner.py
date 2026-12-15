@@ -17,7 +17,7 @@ import libtorrent as lt
 from pirateface import config, ui
 from pirateface.client.files import Unsafe, _file_index, files_in
 from pirateface.client.torrent.session import _get_session
-from pirateface.fleet import apply, heartbeat, plan
+from pirateface.fleet import apply, heartbeat, per_file, plan
 from pirateface.fleet.download import FetchError, _torrent_params, fetch_model
 from pirateface.fleet.store import HeldFile, Store, StoreError, allocated_bytes, file_path, on_disk, torrent_dir
 from pirateface.magnet import _CHECKING
@@ -38,14 +38,16 @@ class _RateSnapshot:
     files, so the per-file sums match the handle totals. The current plan lives in plan_box (a dict with a
     "plan" key), updated by the loop on every rotation."""
 
-    def __init__(self, handles, plan_box=None):
+    def __init__(self, handles, plan_box=None, file_handles=None):
         self._handles = handles
         self._plan_box = plan_box if plan_box is not None else {}
+        self._file_handles = file_handles if file_handles is not None else {}
         self._lock = threading.Lock()
 
     def __call__(self, entries):
         with self._lock:
             handles = dict(self._handles)
+            file_handles = dict(self._file_handles)
             current_plan = self._plan_box.get("plan")
         rates = {}
         live_progress = {}
@@ -120,6 +122,13 @@ class _RateSnapshot:
                 rates[key] = (up_by_path[plan_file.path], down_by_path.get(plan_file.path, 0))
                 live_progress[key] = per_file_progress[plan_file.path]
                 pending.append(SimpleNamespace(path=plan_file.path, file_root=plan_file.file_root, infohash=infohash))
+        for key, handle in file_handles.items():  # a per-file torrent uploads the same file on disk
+            try:
+                upload = int(handle.status().upload_rate)
+            except RuntimeError:  # removed by the loop thread since the copy above
+                continue
+            up, down = rates.get(key, (0, 0))
+            rates[key] = (up + upload, down)
         return rates, live_progress, total_download, pending
 
 
@@ -142,8 +151,9 @@ def run(args):
         sys.exit(f"error: could not use the Smart Seeding directory {fleet_dir}: {e}")
     handles = {}
     _resume_held(fleet_dir, held, handles)
+    file_handles = {}  # (infohash, path) -> per-file torrent of a manifest entry
     plan_box = {}
-    live = _RateSnapshot(handles, plan_box)
+    live = _RateSnapshot(handles, plan_box, file_handles)
     heartbeat.send(args.budget, held.entries, live)  # the first beat, before the first plan
     heartbeat.start(args.budget, held, live)
     try:
@@ -158,14 +168,14 @@ def run(args):
             ("holding", f"{len(held.entries)} files"),
         ]
     )
-    _loop(args, fleet_dir, held, current, handles, live, plan_box)
+    _loop(args, fleet_dir, held, current, handles, file_handles, live, plan_box)
 
 
-def _loop(args, fleet_dir, held, current, handles, live, plan_box):
+def _loop(args, fleet_dir, held, current, handles, file_handles, live, plan_box):
     backoff = BACKOFF_START
     while True:
         try:
-            _apply(args.budget, current, fleet_dir, held, handles)
+            _apply(args.budget, current, fleet_dir, held, handles, file_handles)
             nxt = plan.fetch(args.budget, held.held_roots())
         except plan.Unavailable as e:
             print(
@@ -191,17 +201,19 @@ def _loop(args, fleet_dir, held, current, handles, live, plan_box):
         time.sleep(POLL_SECONDS * random.uniform(1 - JITTER, 1 + JITTER))
 
 
-def _apply(budget_bytes, current, fleet_dir, held, handles):
+def _apply(budget_bytes, current, fleet_dir, held, handles, file_handles):
     """One plan applied: prune entries whose files are gone, evict only what frees space for named
     higher-priority files, fetch the missing files, and record what was placed."""
     held.entries = [entry for entry in held.entries if on_disk(fleet_dir, entry)]
     _demote_unverified(fleet_dir, held, handles)
+    per_file.sync(held.entries, fleet_dir, file_handles)
     decision = apply.decide(current, held.entries, budget_bytes, fleet_dir)
     for entry in decision.evictions:
-        _evict(entry, fleet_dir, held, handles)
+        _evict(entry, fleet_dir, held, handles, file_handles)
     for job in decision.jobs:
         _fetch(job, fleet_dir, held, handles)
         held.save()  # a fetch can take hours: a restart must not lose what earlier ones placed
+        per_file.sync(held.entries, fleet_dir, file_handles)
     for repo_id, path, why in decision.skipped:
         print(f"[pirateface] smart-seed: skipped {repo_id} {path}: {why}")
     held.save()
@@ -260,10 +272,11 @@ def _demote_unverified(fleet_dir, held, handles):
     held.entries = kept
 
 
-def _evict(entry, fleet_dir, held, handles):
+def _evict(entry, fleet_dir, held, handles, file_handles):
     """Delete one held file the plan named for eviction -- only files this command placed, only inside
     the Smart Seeding directory -- and stop seeding the torrent when its last file is gone."""
     held.entries.remove(entry)
+    per_file.leave((entry.infohash, entry.path), file_handles)
     if on_disk(fleet_dir, entry):
         file_path(fleet_dir, entry).unlink()
         print(f"[pirateface] smart-seed: evicted {entry.repo_id} {entry.path} ({ui.gb(entry.size_bytes)})")
