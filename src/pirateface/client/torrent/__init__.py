@@ -70,7 +70,7 @@ def fetch_file(repo_id, filename, stall_timeout=config.STALL_TIMEOUT, magnet=Non
         h, ti, i, size, path = _open(repo_id, filename, magnet, accept_terms)
     done = h.file_progress(lt.torrent_handle.piece_granularity)[i] >= size
     if not done and per_file.fetch(ti, i, h.status().save_path, filename, stall_timeout):
-        return path
+        return path  # the model's handle shows the file at 0% until it rechecks: it does not seed it yet
 
     with _setup_lock(repo_id):
         h, ti, i, size, path = _open(repo_id, filename, magnet, accept_terms)
