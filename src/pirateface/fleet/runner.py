@@ -211,7 +211,7 @@ def _apply(budget_bytes, current, fleet_dir, held, handles, file_handles):
     for entry in decision.evictions:
         _evict(entry, fleet_dir, held, handles, file_handles)
     for job in decision.jobs:
-        _fetch(job, fleet_dir, held, handles)
+        _fetch(job, fleet_dir, held, handles, file_handles)
         held.save()  # a fetch can take hours: a restart must not lose what earlier ones placed
         per_file.sync(held.entries, fleet_dir, file_handles)
     for repo_id, path, why in decision.skipped:
@@ -226,6 +226,8 @@ def _resume_held(fleet_dir, held, handles):
     checks the files on disk and seeds what verifies."""
     repos = {}
     for entry in held.entries:
+        if per_file._wanted(entry):
+            continue  # seeded by its per-file torrent (per_file.sync), not the model's torrent
         if not entry.partial and entry.infohash not in handles and on_disk(fleet_dir, entry):
             repos.setdefault(entry.infohash, entry.repo_id)
     added = 0
@@ -287,32 +289,37 @@ def _evict(entry, fleet_dir, held, handles, file_handles):
                 _get_session().remove_torrent(handle)
 
 
-def _fetch(job, fleet_dir, held, handles):
-    """Download one model's missing files, then record them. A model whose bytes did not arrive keeps
-    whatever files did: libtorrent re-checks them on the next attempt instead of starting over. Placed
-    files are recorded complete; files with partial bytes on disk are recorded as partials so the
-    disk budget counts them and they can be evicted like any other held file."""
+def _fetch(job, fleet_dir, held, handles, file_handles):
+    """Download one model's missing files, then record them: per-file torrents first (fleet/per_file.py), the
+    model's torrent for the rest. Files with partial bytes on disk are recorded as partials so the disk budget
+    counts them and they can be evicted like any other held file."""
     model = job.model
+    name, placed, partials, rest = per_file.fetch(model, job.files, fleet_dir, file_handles)
+    _record(model, name, placed, partials, held)
+    if not rest:
+        return
     try:
-        name, placed = fetch_model(model, job.files, fleet_dir, handles)
+        name, placed = fetch_model(model, rest, fleet_dir, handles)
         partials = ()
         failed = False
-    except FetchError as e:
-        print(f"[pirateface] smart-seed: {e}; its held files are kept, asking again later")
+    except (FetchError, RuntimeError, TimeoutError, OSError) as e:
+        why = e if isinstance(e, FetchError) else f"{model.repo_id}: {e}"  # a FetchError names the repo already
+        print(f"[pirateface] smart-seed: {why}; its held files are kept, asking again later")
         failed = True
         name = getattr(e, "torrent_name", None)
         placed = getattr(e, "placed", ())
         partials = getattr(e, "partials", ())
-    except (RuntimeError, TimeoutError, OSError) as e:
-        print(f"[pirateface] smart-seed: {model.repo_id}: {e}; its held files are kept, asking again later")
-        failed = True
-        name = getattr(e, "torrent_name", None)
-        placed = getattr(e, "placed", ())
-        partials = getattr(e, "partials", ())
+    _record(model, name, placed, partials, held)
+    if failed or not name:
+        _release_if_unheld(model.infohash, held, handles)
+
+
+def _record(model, name, placed, partials, held):
+    """Record placed files as complete and (file, bytes on disk) pairs as partials, replacing older entries."""
     if not name:
-        _release_if_unheld(model.infohash, held, handles)
         return
-    for file in placed:
+    done = [(file, file.size_bytes, False) for file in placed] + [(file, size, True) for file, size in partials]
+    for file, size, partial in done:
         held.entries = [
             entry for entry in held.entries if not (entry.infohash == model.infohash and entry.path == file.path)
         ]
@@ -323,27 +330,10 @@ def _fetch(job, fleet_dir, held, handles):
                 infohash=model.infohash,
                 repo_id=model.repo_id,
                 torrent_name=name,
-                size_bytes=file.size_bytes,
-                partial=False,
+                size_bytes=size,
+                partial=partial,
             )
         )
-    for file, actual in partials:
-        held.entries = [
-            entry for entry in held.entries if not (entry.infohash == model.infohash and entry.path == file.path)
-        ]
-        held.entries.append(
-            HeldFile(
-                path=file.path,
-                file_root=file.file_root,
-                infohash=model.infohash,
-                repo_id=model.repo_id,
-                torrent_name=name,
-                size_bytes=actual,
-                partial=True,
-            )
-        )
-    if failed:
-        _release_if_unheld(model.infohash, held, handles)
 
 
 def _release_if_unheld(infohash, held, handles):

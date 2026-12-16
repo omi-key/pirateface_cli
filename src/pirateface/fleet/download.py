@@ -40,23 +40,32 @@ def _magnet(infohash):
     raise FetchError(f"{infohash} is not a v1 (40-hex) or v2 (64-hex) infohash")
 
 
+def site_torrent(model):
+    """The site's .torrent of the plan model, or None when it is not there or is another torrent."""
+    try:
+        data = api.torrent_file(model.repo_id)
+    except (api.Unreachable, api.LicenseRequired):
+        return None  # a gate the site may lift later; the magnet still works without the pinned file list
+    if not data:
+        return None
+    try:
+        ti = lt.torrent_info(data)
+    except RuntimeError:
+        return None
+    hashes = ti.info_hashes()
+    if str(hashes.v1) == model.infohash or (hashes.has_v2() and str(hashes.v2) == model.infohash):
+        return ti
+    return None
+
+
 def _torrent_params(model):
     """Add-torrent params for one plan model: the site's public trackers, plus the site's .torrent when
     it is listed there so the commit-pinned web seed and file list are known without waiting on a peer."""
     atp = lt.parse_magnet_uri(_magnet(model.infohash))
     atp.trackers = list(api.TRACKERS)
-    try:
-        data = api.torrent_file(model.repo_id)
-    except api.Unreachable:
-        data = None
-    except api.LicenseRequired:
-        data = None  # a gate the site may lift later; the magnet still works without the pinned file list
-    if data:
-        with contextlib.suppress(RuntimeError):
-            ti = lt.torrent_info(data)
-            hashes = ti.info_hashes()
-            if str(hashes.v1) == model.infohash or (hashes.has_v2() and str(hashes.v2) == model.infohash):
-                atp.ti = ti
+    ti = site_torrent(model)
+    if ti is not None:
+        atp.ti = ti
     return atp
 
 
