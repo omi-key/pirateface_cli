@@ -13,6 +13,7 @@ from pirateface import config
 from pirateface._internal.atomic import write_bytes
 from pirateface.client import alerts
 from pirateface.client.files import NotInTorrent, Unavailable, Unsafe, _file_index, _relative, files_in, real_files
+from pirateface.client.torrent import per_file
 from pirateface.client.torrent.handle import _handle, _revive_if_finished
 from pirateface.client.torrent.helpers import _pieces_for
 from pirateface.client.torrent.session import _cleanup
@@ -52,18 +53,27 @@ def save_torrent(path, repo_id=None, magnet=None, accept_terms=None):
     write_bytes(path, lt.bencode({"info": lt.bdecode(h.torrent_file().info_section())}))
 
 
+def _open(repo_id, filename, magnet, accept_terms):
+    """(handle, torrent info, file index, size, path) of one file of the repo's torrent. Callers hold _setup_lock."""
+    h = _handle(repo_id, magnet=magnet, accept_terms=accept_terms)
+    h = _revive_if_finished(repo_id, h, magnet, accept_terms=accept_terms)
+    ti = h.torrent_file()
+    i = _file_index(ti, filename)
+    if i is None:
+        raise NotInTorrent("not in the torrent")
+    fs = ti.files()
+    return h, ti, i, fs.file_size(i), Path(h.status().save_path) / fs.file_path(i)
+
+
 def fetch_file(repo_id, filename, stall_timeout=config.STALL_TIMEOUT, magnet=None, accept_terms=None):
     with _setup_lock(repo_id):
-        h = _handle(repo_id, magnet=magnet, accept_terms=accept_terms)
-        h = _revive_if_finished(repo_id, h, magnet, accept_terms=accept_terms)
+        h, ti, i, size, path = _open(repo_id, filename, magnet, accept_terms)
+    done = h.file_progress(lt.torrent_handle.piece_granularity)[i] >= size
+    if not done and per_file.fetch(ti, i, h.status().save_path, filename, stall_timeout):
+        return path
 
-        ti = h.torrent_file()
-        i = _file_index(ti, filename)
-        if i is None:
-            raise NotInTorrent("not in the torrent")
-        fs = ti.files()
-        size = fs.file_size(i)
-        path = Path(h.status().save_path) / fs.file_path(i)
+    with _setup_lock(repo_id):
+        h, ti, i, size, path = _open(repo_id, filename, magnet, accept_terms)
         # Set all priorities in one call (all-skipped for a moment drops the web seed), from our own set:
         # libtorrent applies them lazily, so reading them back across threads loses updates.
         # Keep accumulating wanted files: from_pretrained fetches several files in parallel.

@@ -12,6 +12,7 @@ cli.main  # entry point: [project.scripts] pf and pirateface
 rescue._wait_for_rescues  # @atexit.register: runs at interpreter exit
 torrent._cleanup  # @atexit.register: runs at interpreter exit
 _.flags  # libtorrent add_torrent_params.flags, read by libtorrent (client/torrent.py)
+_.renamed_files  # libtorrent add_torrent_params.renamed_files, read by libtorrent (client/torrent/per_file.py)
 _.addheaders  # urllib OpenerDirector.addheaders, read by urllib (seed/clients.py)
 _.bar_format  # tqdm bar_format, read by tqdm on each redraw (ui.py)
 _.initial  # tqdm's initial count, read when formatting the average rate (ui.py)
