@@ -242,7 +242,7 @@ def _apply(budget_bytes, current, fleet_dir, held, handles, file_handles, stats=
     higher-priority files, fetch the missing files, and record what was placed."""
     held.entries = [entry for entry in held.entries if on_disk(fleet_dir, entry)]
     _demote_unverified(fleet_dir, held, handles)
-    per_file.sync(held.entries, fleet_dir, file_handles)
+    per_file.sync(held.entries, fleet_dir, handles, file_handles)
     decision = apply.decide(current, held.entries, budget_bytes, fleet_dir)
     if stats:
         stats.begin_plan(len(decision.skipped))
@@ -253,7 +253,7 @@ def _apply(budget_bytes, current, fleet_dir, held, handles, file_handles, stats=
             stats.phase("fetching")
         _fetch(job, fleet_dir, held, handles, stats)
         held.save()  # a fetch can take hours: a restart must not lose what earlier ones placed
-        per_file.sync(held.entries, fleet_dir, file_handles)
+        per_file.sync(held.entries, fleet_dir, handles, file_handles)
     for repo_id, path, why in decision.skipped:
         print(f"[pirateface] smart-seed: skipped {repo_id} {path}: {why}")
     held.save()

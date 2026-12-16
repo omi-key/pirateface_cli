@@ -1,11 +1,10 @@
 """Files recorded complete in the manifest also seed through their per-file torrent (/api/files/<root>), which every upload of the file shares.
-
-The site's .torrent has no piece layers, so libtorrent hash-checks the file on disk once when it is added."""
+They are added in seed mode once the model's torrent has verified the file."""
 
 import libtorrent as lt
 
 from pirateface.client import api
-from pirateface.client.files import real_files
+from pirateface.client.files import _file_index, real_files
 from pirateface.client.torrent.session import _get_session
 from pirateface.config import MIN_FILE_BYTES
 from pirateface.fleet.store import torrent_dir
@@ -13,6 +12,16 @@ from pirateface.fleet.store import torrent_dir
 
 def _wanted(entry):
     return not entry.partial and len(entry.file_root) == 64 and entry.size_bytes >= MIN_FILE_BYTES
+
+
+def _verified(entry, handles):
+    """True when the model's torrent has verified the whole file."""
+    h = handles.get(entry.infohash)
+    if h is None or not h.status().has_metadata:
+        return False
+    ti = h.torrent_file()
+    i = _file_index(ti, entry.path)
+    return i is not None and h.file_progress(lt.torrent_handle.piece_granularity)[i] == ti.files().file_size(i)
 
 
 def _shared(listed, entry):
@@ -39,7 +48,8 @@ def _params(ti, entry, fleet_dir):
     atp.save_path = str(torrent_dir(fleet_dir, entry.infohash) / entry.torrent_name)
     atp.renamed_files = {real_files(ti.files())[0]: entry.path}  # the site may name the file differently
     # Never download: the file on disk belongs to the model's torrent too.
-    atp.flags |= lt.torrent_flags.upload_mode
+    # Seed mode: no check on add. libtorrent hashes the file on a peer's first request.
+    atp.flags |= lt.torrent_flags.upload_mode | lt.torrent_flags.seed_mode
     return atp
 
 
@@ -58,19 +68,21 @@ def leave(key, file_handles):
         _get_session().remove_torrent(h)
 
 
-def sync(entries, fleet_dir, file_handles):
-    """Remove the per-file torrents of files no longer complete in the manifest, and add those of complete files.
-    file_handles maps (infohash, path) to a handle. A file the site did not answer for is tried again next time."""
+def sync(entries, fleet_dir, handles, file_handles):
+    """Remove the per-file torrents of files no longer complete in the manifest, and add one per pieces root
+    for verified files. file_handles maps (infohash, path) to a handle."""
     complete = {(entry.infohash, entry.path): entry for entry in entries if _wanted(entry)}
     for key in set(file_handles) - set(complete):
         leave(key, file_handles)
+    joined_roots = {complete[key].file_root for key in file_handles}
     for key, entry in complete.items():
-        if key in file_handles:
+        if key in file_handles or entry.file_root in joined_roots:
             continue
         try:
-            h = _join(entry, fleet_dir)
+            h = _verified(entry, handles) and _join(entry, fleet_dir)
         except (OSError, RuntimeError, ValueError, KeyError, TypeError) as e:
             print(f"[pirateface] smart-seed: {entry.repo_id} {entry.path}: per-file swarm not joined: {e}")
             continue
         if h:
             file_handles[key] = h
+            joined_roots.add(entry.file_root)
