@@ -201,10 +201,11 @@ def _file_v2(size, leaves, piece_roots, per_piece, plen, piece_pad):
     return b"", b""
 
 
-def _hash_file_parallel(opener, *, per_piece, plen, piece_pad, padded, keep_sums, keep_blocks, stop):
+def _hash_file_parallel(opener, *, per_piece, plen, piece_pad, padded, keep_sums, keep_blocks, stop, block_file=None):
     """Hash one file with no shared state, so files can be hashed concurrently: reads whole spans (or READ
     bytes) into per-file v1 piece hashes, 16 KiB leaves, an optional whole-file SHA-256 and an optional
-    file of block hashes (a TemporaryFile the caller consumes and closes, or this function on error).
+    file of block hashes (block_file if given, else a TemporaryFile the caller consumes and closes, or this
+    function on error).
 
     BEP 47 padding aligns every file to a piece boundary in a multi-file torrent, so this file's v1 pieces
     are complete on their own: its zero pad folds into the last piece, fed in BLOCK-sized chunks so many
@@ -214,7 +215,8 @@ def _hash_file_parallel(opener, *, per_piece, plen, piece_pad, padded, keep_sums
     size, leaves, piece_roots, carry = 0, [], [], b""
     v1 = _V1Pieces(plen)
     whole = hashlib.sha256() if keep_sums else None
-    block_file = tempfile.TemporaryFile(prefix="pf-blocks-") if keep_blocks else None  # noqa: SIM115  # closed by caller, or the except below
+    if keep_blocks and block_file is None:
+        block_file = tempfile.TemporaryFile(prefix="pf-blocks-")  # noqa: SIM115  # closed by caller, or the except below
 
     def add_leaves(digests):
         nonlocal leaves
@@ -270,6 +272,7 @@ def build_from(
     on_piece=None,
     *,
     threads=1,
+    hash_file=None,
 ):
     """Hybrid torrent from sources: (path parts, opener) pairs in torrent order (from_folder sorts them).
 
@@ -287,7 +290,7 @@ def build_from(
     path exactly, with its piece checkpoints. Parallel mode (threads > 1) honours done, fills sums, keeps
     block hashes in torrent order and calls on_file once per newly hashed file in torrent order, but not
     partial or on_piece: piece checkpoints resume one stream's sequential whole-file hash, which files
-    hashed concurrently do not share.
+    hashed concurrently do not share. hash_file: used instead of _hash_file_parallel() in parallel mode.
     """
     if isinstance(threads, bool) or not isinstance(threads, int) or threads < 1:
         raise ValueError("threads must be a whole number of at least 1")
@@ -296,7 +299,7 @@ def build_from(
     if threads > 1:
         if partial or on_piece:
             raise ValueError("piece checkpoints (partial, on_piece) need sequential hashing; use threads=1")
-        return _build_parallel(name, sources, trackers, plen, sums, blocks, done, on_file, threads)
+        return _build_parallel(name, sources, trackers, plen, sums, blocks, done, on_file, threads, hash_file)
     per_piece = blocks_per_piece(plen)
     piece_pad = _merkle([ZERO] * per_piece, ZERO)
     v1 = _V1Pieces(plen)
@@ -366,7 +369,7 @@ def _encode(name, trackers, plen, tree, files, layers, pieces):
     return bencode(torrent), hashlib.sha1(encoded_info).hexdigest(), hashlib.sha256(encoded_info).hexdigest()
 
 
-def _build_parallel(name, sources, trackers, plen, sums, blocks, done, on_file, threads):
+def _build_parallel(name, sources, trackers, plen, sums, blocks, done, on_file, threads, hash_file=None):
     """Hash files concurrently, then assemble in torrent order: the same bytes build_from() builds one file
     at a time. At most threads*2 files are hashed at once and each file's block hashes are drained into
     blocks in torrent order as its result arrives, so a repo with more files than the process's open-file
@@ -384,7 +387,7 @@ def _build_parallel(name, sources, trackers, plen, sums, blocks, done, on_file, 
     def hash_one(opener):
         if stop.is_set():
             raise CancelledError
-        return _hash_file_parallel(
+        return (hash_file or _hash_file_parallel)(
             opener,
             per_piece=per_piece,
             plen=plen,

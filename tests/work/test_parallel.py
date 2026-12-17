@@ -1,5 +1,6 @@
 """One rescue lease, multiple streams. No network, account or user checkpoints."""
 
+import concurrent.futures
 import hashlib
 import io
 import os
@@ -13,7 +14,7 @@ from unittest.mock import Mock, patch
 
 from pirateface import cli, ui
 from pirateface.seed import hybrid, proofs, user
-from pirateface.work import build, checkpoint, runner, site, source
+from pirateface.work import build, checkpoint, procs, runner, site, source
 from pirateface.work.errors import WorkError, WorkUnreachable
 from pirateface.work.renewal import Lease
 
@@ -38,6 +39,12 @@ class ParallelWork(unittest.TestCase):
         self.plen = hybrid.piece_length(self.total)
         self.trackers = ["https://example.invalid/announce"]
         self.open = self.enterContext(patch.object(source, "_open", side_effect=self.response))
+        # Workers as threads in this process, so the patches above reach them.
+        self.enterContext(patch.object(procs, "_executor", side_effect=self.thread_executor))
+
+    @staticmethod
+    def thread_executor(workers, ctx, initargs):
+        return concurrent.futures.ThreadPoolExecutor(workers, initializer=procs._init, initargs=initargs)
 
     def response(self, url, headers, path, start, end, timeout, pause):
         data = self.data[path]
@@ -149,7 +156,7 @@ class ParallelWork(unittest.TestCase):
         self.open.stop()
         ranges = []
         budget = source.RateLimiter(100_000_000)
-        self.enterContext(patch.object(source, "RateLimiter", return_value=budget))
+        self.enterContext(patch.object(procs, "_SharedRateLimiter", return_value=budget))
 
         def open_range(url, timeout, *, headers=None, policy=None):
             start, end = map(int, headers["Range"].removeprefix("bytes=").split("-"))
@@ -176,14 +183,15 @@ class ParallelWork(unittest.TestCase):
             patch.object(site, "complete", return_value=(200, {"ok": True, "status": "approved"}))
         )
         budget = source.RateLimiter(100_000_000)
-        limiter = self.enterContext(patch.object(source, "RateLimiter", return_value=budget))
+        limiter = self.enterContext(patch.object(procs, "_SharedRateLimiter", return_value=budget))
         builder = self.enterContext(patch.object(hybrid, "build_from", wraps=hybrid.build_from))
         cli._main()
         lease.assert_called_once()
         complete.assert_called_once()
         self.assertEqual(complete.call_args.args[1], "job")
         self.assertEqual(builder.call_args.kwargs["threads"], 3)
-        limiter.assert_called_once_with(100_000_000)
+        limiter.assert_called_once()
+        self.assertEqual(limiter.call_args.args[1], 100_000_000)
         self.assertEqual(budget._bytes_read, self.total)
 
     def test_cli_default_and_invalid_values(self):

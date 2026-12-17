@@ -1,5 +1,6 @@
 """Builds one job's hybrid torrent by streaming its files, and checks the result against the job."""
 
+import contextlib
 import threading
 import time
 
@@ -7,7 +8,7 @@ from pirateface import ui
 from pirateface._internal.folders import packing_name
 from pirateface._internal.skip import kept_files
 from pirateface.seed import hybrid
-from pirateface.work import checkpoint, source
+from pirateface.work import checkpoint, procs, source
 from pirateface.work.errors import WorkError, WorkUnreachable
 from pirateface.work.renewal import Lease
 from pirateface.work.resumable_hash import ResumableSHA256
@@ -176,18 +177,27 @@ def build(
             on_reuse(sum(f["size"] for f in done) + (partial["offset"] if partial else 0))
         finished = {f["path"]: (f["size"], *map(bytes.fromhex, f["hashes"])) for f in done}
         sources = [(f["path"].split("/"), lambda f=f: opener(f["path"])) for f in files]
-        data, v1, _v2 = hybrid.build_from(
-            packing_name(repo, revision),
-            sources,
-            trackers,
-            plen,
-            blocks=blocks,
-            done=finished,
-            on_file=on_file,
-            partial=partial,
-            on_piece=on_piece if piece_checkpoints else None,
-            threads=threads,
-        )
+        workers = contextlib.nullcontext()
+        if threads > 1:  # each file in a worker process: concurrent files no longer share one interpreter lock
+            workers = procs.Pool(threads, on_read, on_end, max_download_rate)
+            sources = [
+                (f["path"].split("/"), procs.open_spec(repo, revision, f["path"], f["size"], connections))
+                for f in files
+            ]
+        with workers:
+            data, v1, _v2 = hybrid.build_from(
+                packing_name(repo, revision),
+                sources,
+                trackers,
+                plen,
+                blocks=blocks,
+                done=finished,
+                on_file=on_file,
+                partial=partial,
+                on_piece=on_piece if piece_checkpoints else None,
+                threads=threads,
+                hash_file=workers.hash_file if threads > 1 else None,
+            )
     finally:
         # The lease is stopped by the caller (the job loop) once proofs.answer() has run, so the
         # heartbeat stays alive through the proof upload.
