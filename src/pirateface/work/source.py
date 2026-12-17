@@ -5,6 +5,7 @@ import concurrent.futures
 import contextlib
 import hashlib
 import http.client
+import mmap
 import os
 import re
 import threading
@@ -162,12 +163,12 @@ def _open(url, headers, path, start, end, timeout, pause):
     raise _gave_up(path, last) from last
 
 
-def _read(resp):
-    """(the next chunk of resp, None), or (b"", the error that cut it short)."""
+def _read_into(resp, view):
+    """(bytes of resp read into view, None), or (0, the error that cut it short)."""
     try:
-        return resp.read(CHUNK), None
+        return resp.readinto(view), None
     except (OSError, http.client.HTTPException) as e:  # reset, timeout, IncompleteRead
-        return b"", e
+        return 0, e
 
 
 def _direct(url, resp, headers):
@@ -191,6 +192,14 @@ def _span_ranges(offset, length):
     """Yield (start, end) inclusive byte ranges of SPAN-sized pieces covering offset..length."""
     for start in range(offset, length, SPAN):
         yield start, min(start + SPAN, length) - 1
+
+
+def _anonymous_map(size):
+    """An anonymous map of size bytes, private to this process where the platform takes flags (fileno -1 makes
+    it anonymous; without MAP_PRIVATE, Unix would map it shared)."""
+    if hasattr(mmap, "MAP_PRIVATE"):
+        return mmap.mmap(-1, size, flags=mmap.MAP_PRIVATE)
+    return mmap.mmap(-1, size)
 
 
 class Stream:
@@ -252,27 +261,32 @@ class Stream:
         return resp
 
     def _fetch(self, start, end):
-        """Bytes start..end of the file. A connection that drops is reopened where it stopped."""
-        buf, drops, resp = bytearray(), 0, None
+        """Bytes start..end of the file, read in place into an anonymous map (only written pages are resident).
+        A connection that drops is reopened where it stopped."""
+        buf, filled, drops, resp = _anonymous_map(end - start + 1), 0, 0, None
         try:
-            while start + len(buf) <= end:
-                if self._stop.is_set():
-                    raise _Stopped
-                if resp is None:
-                    resp = self._connect(start + len(buf), end)
-                part, error = _read(resp)
-                if part:
-                    buf += part
-                    drops = 0
-                    self._throttle(len(part))
-                    continue
-                drops += 1
-                self._reopen(resp, error, drops)
-                resp = None
+            with memoryview(buf) as view:
+                while filled < len(buf):
+                    if self._stop.is_set():
+                        raise _Stopped
+                    if resp is None:
+                        resp = self._connect(start + filled, end)
+                    received, error = _read_into(resp, view[filled : filled + CHUNK])
+                    if received:
+                        filled += received
+                        drops = 0
+                        self._throttle(received)
+                        continue
+                    drops += 1
+                    self._reopen(resp, error, drops)
+                    resp = None
+        except Exception:
+            buf.close()  # the future keeps the traceback, and with it this frame and the span
+            raise
         finally:
             if resp is not None:
                 resp.close()
-        return bytes(buf)
+        return buf
 
     def _reopen(self, resp, error, drops):
         """Close a response that ended early and back off before the next connection."""
@@ -308,6 +322,7 @@ class Stream:
         """Append up to n bytes from fetched spans into buf, stopping at the end of the file."""
         while len(buf) < n:
             if self._at == len(self._chunk):
+                self._chunk = b""  # drop the used span before waiting for the next
                 self._chunk, self._at = self._next_chunk(), 0
                 if self._chunk is None:
                     self._chunk = b""
@@ -332,6 +347,19 @@ class Stream:
             )
         self.ended = True
         self.on_end(self.path, self.sha.hexdigest(), self.size)
+
+    def read_span(self):
+        """The rest of the current fetched span, or the next one, hashed and reported like read() but not
+        copied: for a reader that takes any length. Empty at the end."""
+        if self._error is not None:
+            raise self._error
+        if self._at == len(self._chunk):
+            self._chunk = b""  # drop the used span before waiting for the next
+            self._chunk, self._at = self._next_chunk() or b"", 0
+        view = memoryview(self._chunk)[self._at :]
+        self._at = len(self._chunk)
+        self._account(view)
+        return view
 
     def read(self, n):
         if self._error is not None:

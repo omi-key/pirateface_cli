@@ -22,6 +22,7 @@ from pathlib import Path
 from threading import Event
 
 BLOCK = 16384
+READ = 4 << 20  # bytes per read in parallel hashing from a source with no read_span()
 ZERO = bytes(32)
 MIN_EXP, MAX_EXP, TARGET_PIECES = 18, 26, 2000
 # 57k pieces x (20 B v1 + 32 B v2) is about 3 MB, the site's .torrent upload limit.
@@ -201,8 +202,8 @@ def _file_v2(size, leaves, piece_roots, per_piece, plen, piece_pad):
 
 
 def _hash_file_parallel(opener, *, per_piece, plen, piece_pad, padded, keep_sums, keep_blocks, stop):
-    """Hash one file with no shared state, so files can be hashed concurrently: streams its BLOCK reads the
-    way _hash_file() does, into per-file v1 piece hashes, an optional whole-file SHA-256 and an optional
+    """Hash one file with no shared state, so files can be hashed concurrently: reads whole spans (or READ
+    bytes) into per-file v1 piece hashes, 16 KiB leaves, an optional whole-file SHA-256 and an optional
     file of block hashes (a TemporaryFile the caller consumes and closes, or this function on error).
 
     BEP 47 padding aligns every file to a piece boundary in a multi-file torrent, so this file's v1 pieces
@@ -210,26 +211,38 @@ def _hash_file_parallel(opener, *, per_piece, plen, piece_pad, padded, keep_sums
     concurrent pads do not each allocate a whole piece of zeros. Returns
     (size, root, layer, v1 piece hashes, whole-file hex or None, block-hash file or None).
     """
-    size, leaves, piece_roots = 0, [], []
+    size, leaves, piece_roots, carry = 0, [], [], b""
     v1 = _V1Pieces(plen)
     whole = hashlib.sha256() if keep_sums else None
     block_file = tempfile.TemporaryFile(prefix="pf-blocks-") if keep_blocks else None  # noqa: SIM115  # closed by caller, or the except below
+
+    def add_leaves(digests):
+        nonlocal leaves
+        if block_file:
+            block_file.write(b"".join(digests))
+        for digest in digests:
+            leaves.append(digest)
+            if len(leaves) == per_piece:
+                piece_roots.append(_merkle(leaves, ZERO))
+                leaves = []
+
     try:
         with opener() as f:
-            while block := f.read(BLOCK):
+            spans = hasattr(f, "read_span")
+            while chunk := f.read_span() if spans else f.read(READ):
                 if stop.is_set():
                     raise CancelledError
-                size += len(block)
-                v1.add(block)
+                size += len(chunk)
+                v1.add(chunk)
                 if whole:
-                    whole.update(block)
-                digest = hashlib.sha256(block).digest()
-                leaves.append(digest)
-                if block_file:
-                    block_file.write(digest)
-                if len(leaves) == per_piece:
-                    piece_roots.append(_merkle(leaves, ZERO))
-                    leaves = []
+                    whole.update(chunk)
+                chunk = memoryview(carry + chunk if carry else chunk)  # carry: the last chunk's partial block
+                end = len(chunk) - len(chunk) % BLOCK
+                add_leaves([hashlib.sha256(chunk[i : i + BLOCK]).digest() for i in range(0, end, BLOCK)])
+                carry = bytes(chunk[end:])
+                chunk = None  # drop the fetched span before the next read waits for another
+            if carry:
+                add_leaves([hashlib.sha256(carry).digest()])
         if padded and size:
             pad = -size % plen
             while pad:
@@ -260,8 +273,8 @@ def build_from(
 ):
     """Hybrid torrent from sources: (path parts, opener) pairs in torrent order (from_folder sorts them).
 
-    opener() is a context manager whose read(n) returns the next n bytes, or b"" at the end. Every read
-    except the last must return exactly BLOCK bytes: each read is hashed as one v2 leaf. Nothing is kept,
+    opener() is a context manager whose read(n) returns the next n bytes, or b"" at the end. With threads=1,
+    every read but the last must be exactly BLOCK bytes (one v2 leaf); with more, any length. Nothing is kept,
     so a source can be a network stream. Returns (bytes, v1 hex, v2 hex). sums: as for build().
     blocks: a proofs.BlockHashes that keeps every block hash, for the block proofs after submitting.
     done: {path: (size, pieces root, piece layer, v1 piece hashes)} of files hashed by an earlier run, used
