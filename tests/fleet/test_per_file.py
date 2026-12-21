@@ -71,6 +71,19 @@ class SyncTests(unittest.TestCase):
         self.assertEqual(len(file_handles), 1)
         self.assertEqual(lookup.call_count, 1)
 
+    def test_not_shared_for_one_entry_is_shared_for_another(self):
+        """The only sibling is entry A's own upload: A has no other upload, but for B (same file) A is one."""
+        a, b = _held(V1, "x.bin"), _held("e" * 40, "y.bin")
+        handles = {
+            V1: SimpleNamespace(torrent_file=_model_ti),
+            "e" * 40: SimpleNamespace(torrent_file=lambda: _model_ti("e" * 40, "f" * 64)),
+        }
+        listed = {"siblings": [{"infohash": V1}], "torrent": "/api/files/x.torrent"}
+        file_handles = {}
+        with mock.patch.object(per_file.api, "file_root", return_value=listed):
+            per_file.sync([a, b], Path("/fleet"), handles, file_handles)
+        self.assertEqual(list(file_handles), [("e" * 40, "y.bin")])
+
     def test_not_shared_is_not_looked_up_again_until_it_expires(self):
         entries = [_held()]
         with (

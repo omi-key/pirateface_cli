@@ -14,7 +14,7 @@ from pirateface.config import MIN_FILE_BYTES
 from pirateface.fleet.store import torrent_dir
 
 NOT_SHARED_FOR = 6 * 3600  # a file the site does not list, or lists for no other upload, is looked up again after this
-_not_shared = {}  # pieces root -> time.monotonic() before which it is not looked up again
+_not_shared = {}  # (infohash, path) -> time.monotonic() before which the entry's file is not looked up again
 
 
 def _wanted(entry):
@@ -62,13 +62,14 @@ def _params(ti, entry, fleet_dir):
 
 
 def _join(entry, fleet_dir, model_ti):
-    if time.monotonic() < _not_shared.get(entry.file_root, 0):
+    key = (entry.infohash, entry.path)  # per entry: whether another upload has the file depends on the model's own
+    if time.monotonic() < _not_shared.get(key, 0):
         return None
     listed = api.file_root(entry.file_root)
     if listed is None and time.monotonic() < api_transport._down_until:
         return None  # the site did not answer: look it up again on the next sync
     if not listed or not _shared(listed, model_ti):
-        _not_shared[entry.file_root] = time.monotonic() + NOT_SHARED_FOR
+        _not_shared[key] = time.monotonic() + NOT_SHARED_FOR
         return None
     ti = _load(listed, entry)
     return ti and _get_session().add_torrent(_params(ti, entry, fleet_dir))
