@@ -1,5 +1,5 @@
 """Files recorded complete in the manifest also seed through their per-file torrent (/api/files/<root>), which every upload of the file shares.
-They are added in seed mode once the model's torrent has verified the file."""
+They are added and hash-checked once the model's torrent has verified the file."""
 
 import contextlib
 import time
