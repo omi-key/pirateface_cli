@@ -1,10 +1,13 @@
 """#429: held files also seed through their per-file torrents, once per pieces root."""
 
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
+
+import libtorrent as lt
 
 from pirateface.client.api import transport as api_transport
 from pirateface.fleet import per_file, runner
@@ -169,6 +172,45 @@ class EvictTests(unittest.TestCase):
                 runner._evict(entry, fleet, held, {}, file_handles)
             self.assertEqual(seen, [((V1, "x.bin"), True)])
             self.assertFalse(path.exists())
+
+
+class ParamsTests(unittest.TestCase):
+    """The site's per-file torrent has no piece layers: it must hash the file before it seeds."""
+
+    def _seed(self, payload, damaged):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            src = Path(tmp) / "src"
+            src.mkdir()
+            (src / "model.bin").write_bytes(payload)
+            fs = lt.file_storage()
+            lt.add_files(fs, str(src / "model.bin"))
+            ct = lt.create_torrent(fs, 32 * 1024, lt.create_torrent.v2_only)
+            lt.set_piece_hashes(ct, str(src))
+            torrent = lt.bdecode(lt.bencode(ct.generate()))
+            torrent.pop(b"piece layers")
+            ti = lt.torrent_info(lt.bencode(torrent))
+            entry = _held(path="sub/x.bin", size=len(payload))
+            held = runner.file_path(Path(tmp) / "fleet", entry)
+            held.parent.mkdir(parents=True)
+            held.write_bytes(payload[:5] + bytes([payload[5] ^ damaged]) + payload[6:])
+            session = lt.session({"listen_interfaces": "127.0.0.1:0", "enable_dht": False, "enable_lsd": False})
+            h = session.add_torrent(per_file._params(ti, entry, Path(tmp) / "fleet"))
+            deadline = time.monotonic() + 30
+            while h.status().state in (lt.torrent_status.checking_files, lt.torrent_status.checking_resume_data):
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(0.05)
+            pieces = h.status().num_pieces
+            session.remove_torrent(h)
+            return pieces, ti.num_pieces()
+
+    def test_an_intact_file_seeds_every_piece(self):
+        pieces, total = self._seed(bytes(range(256)) * 1024, damaged=0)
+        self.assertEqual(pieces, total)
+
+    def test_a_damaged_file_seeds_nothing(self):
+        """Without piece layers only the file's root is known: one flipped byte fails every piece."""
+        pieces, _total = self._seed(bytes(range(256)) * 1024, damaged=1)
+        self.assertEqual(pieces, 0)
 
 
 if __name__ == "__main__":

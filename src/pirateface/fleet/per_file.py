@@ -55,9 +55,9 @@ def _params(ti, entry, fleet_dir):
     atp.ti = ti
     atp.save_path = str(torrent_dir(fleet_dir, entry.infohash) / entry.torrent_name)
     atp.renamed_files = {real_files(ti.files())[0]: entry.path}  # the site may name the file differently
-    # Never download: the file on disk belongs to the model's torrent too.
-    # Seed mode: no check on add. libtorrent hashes the file on a peer's first request.
-    atp.flags |= lt.torrent_flags.upload_mode | lt.torrent_flags.seed_mode
+    # Never download: the file on disk belongs to the model's torrent too. No seed mode: the site's per-file
+    # torrents carry no piece layers, so only a hash check gives libtorrent the hashes downloaders ask for.
+    atp.flags |= lt.torrent_flags.upload_mode
     return atp
 
 
