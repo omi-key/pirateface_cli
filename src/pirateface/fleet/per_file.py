@@ -1,13 +1,20 @@
 """Files recorded complete in the manifest also seed through their per-file torrent (/api/files/<root>), which every upload of the file shares.
 They are added in seed mode once the model's torrent has verified the file."""
 
+import contextlib
+import time
+
 import libtorrent as lt
 
 from pirateface.client import api
+from pirateface.client.api import transport as api_transport
 from pirateface.client.files import _file_index, real_files
 from pirateface.client.torrent.session import _get_session
 from pirateface.config import MIN_FILE_BYTES
 from pirateface.fleet.store import torrent_dir
+
+NOT_SHARED_FOR = 6 * 3600  # a file the site does not list, or lists for no other upload, is looked up again after this
+_not_shared = {}  # pieces root -> time.monotonic() before which it is not looked up again
 
 
 def _wanted(entry):
@@ -24,9 +31,10 @@ def _verified(entry, handles):
     return i is not None and h.file_progress(lt.torrent_handle.piece_granularity)[i] == ti.files().file_size(i)
 
 
-def _shared(listed, entry):
+def _shared(listed, model_ti):
     """True when another listed upload also has the file: otherwise the model's torrent reaches every peer."""
-    return any(s.get("infohash") != entry.infohash for s in listed.get("siblings") or ())
+    own = {str(model_ti.info_hashes().v1), str(model_ti.info_hashes().v2)}
+    return any(s.get("infohash") not in own for s in listed.get("siblings") or ())
 
 
 def _load(listed, entry):
@@ -53,9 +61,14 @@ def _params(ti, entry, fleet_dir):
     return atp
 
 
-def _join(entry, fleet_dir):
+def _join(entry, fleet_dir, model_ti):
+    if time.monotonic() < _not_shared.get(entry.file_root, 0):
+        return None
     listed = api.file_root(entry.file_root)
-    if not listed or not _shared(listed, entry):
+    if listed is None and time.monotonic() < api_transport._down_until:
+        return None  # the site did not answer: look it up again on the next sync
+    if not listed or not _shared(listed, model_ti):
+        _not_shared[entry.file_root] = time.monotonic() + NOT_SHARED_FOR
         return None
     ti = _load(listed, entry)
     return ti and _get_session().add_torrent(_params(ti, entry, fleet_dir))
@@ -65,7 +78,8 @@ def leave(key, file_handles):
     """Remove one per-file torrent from the session. Call it before deleting the file."""
     h = file_handles.pop(key, None)
     if h is not None:
-        _get_session().remove_torrent(h)
+        with contextlib.suppress(RuntimeError):  # already removed from the session
+            _get_session().remove_torrent(h)
 
 
 def sync(entries, fleet_dir, handles, file_handles):
@@ -79,7 +93,7 @@ def sync(entries, fleet_dir, handles, file_handles):
         if key in file_handles or entry.file_root in joined_roots:
             continue
         try:
-            h = _verified(entry, handles) and _join(entry, fleet_dir)
+            h = _verified(entry, handles) and _join(entry, fleet_dir, handles[entry.infohash].torrent_file())
         except (OSError, RuntimeError, ValueError, KeyError, TypeError) as e:
             print(f"[pirateface] smart-seed: {entry.repo_id} {entry.path}: per-file swarm not joined: {e}")
             continue
