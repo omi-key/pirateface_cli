@@ -5,6 +5,7 @@ import concurrent.futures
 import contextlib
 import hashlib
 import http.client
+import math
 import mmap
 import os
 import re
@@ -129,8 +130,15 @@ def _wait(error, attempt):
     return _backoff(attempt)
 
 
+def _whole(start, end):
+    """True when bytes start..end are a whole file: only a file shorter than SPAN has a first span this short."""
+    return start == 0 and end < SPAN - 1
+
+
 def _checked(resp, path, start, end):
     """The file's full length, after checking that resp serves bytes start..end."""
+    if _whole(start, end) and resp.status == 200 and resp.headers.get("Content-Length"):
+        return int(resp.headers["Content-Length"])
     if resp.status != 206:
         raise WorkError(f"{path}: Hugging Face would not serve the download from byte {start}")
     match = _CONTENT_RANGE.fullmatch(resp.headers.get("Content-Range") or "")
@@ -170,7 +178,8 @@ def _gave_up(path, last):
 
 def _open(url, headers, path, start, end, timeout, pause):
     """(response, the file's full length) for bytes start..end, retrying the connection."""
-    headers = headers | {"Range": f"bytes={start}-{end}"}
+    if not _whole(start, end):  # a range that ends a small file can stall before its last byte on Hugging Face
+        headers = headers | {"Range": f"bytes={start}-{end}"}
     for attempt in range(ATTEMPTS):
         try:
             return _open_once(url, headers, path, start, end, timeout)
@@ -209,7 +218,8 @@ def _discover(url, headers, path, offset, expected_size, pause):
     span. There is no response when nothing is left to request."""
     if expected_size is not None and offset >= expected_size:
         return (url, headers), expected_size, None
-    resp, length = _open(url, headers, path, offset, offset + SPAN - 1, TIMEOUT, pause)
+    end = min(offset + SPAN, expected_size or math.inf) - 1
+    resp, length = _open(url, headers, path, offset, end, TIMEOUT, pause)
     direct = _direct(url, resp, headers)
     if direct[0] != url:
         # The wait for Hugging Face needed TIMEOUT; this body is a CDN read and gets the CDN stall timeout.
