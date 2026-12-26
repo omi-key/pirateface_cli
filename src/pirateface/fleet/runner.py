@@ -111,7 +111,7 @@ class Session:
     @contextlib.contextmanager
     def dropping(self, entry, last):
         """Around deleting one held file; last: nothing else of its torrent is held."""
-        per_file.leave((entry.infohash, entry.path), self.file_handles)
+        per_file.leave((entry.infohash, entry.path), self.fleet_dir, self.file_handles)
         yield
         if last:
             self.release(entry.infohash)
@@ -275,7 +275,9 @@ def _run_locked(args, fleet_dir):
     with (
         reporting(args.stats_dir, fleet_dir, handles) as stats,
         # qBittorrent keeps its own, and goes on seeding when pf stops.
-        _saving_resume_data(fleet_dir, held, handles) if isinstance(client, Session) else contextlib.nullcontext(),
+        _saving_resume_data(fleet_dir, held, handles, client.file_handles)
+        if isinstance(client, Session)
+        else contextlib.nullcontext(),
         _builder(args, fleet_dir, held, handles) as builder,
     ):
         try:
@@ -290,7 +292,7 @@ def _run_locked(args, fleet_dir):
 
 
 @contextlib.contextmanager
-def _saving_resume_data(fleet_dir, held, handles):
+def _saving_resume_data(fleet_dir, held, handles, file_handles):
     """Save resume data on every way out, SIGTERM included. Outside _builder, so a slow save never keeps a lease: that
     goes back first, and a save that is killed only means the next start checks those files."""
     stopping = []
@@ -306,7 +308,7 @@ def _saving_resume_data(fleet_dir, held, handles):
     finally:
         stopping.append(None)
         try:
-            save_resume(fleet_dir, held, handles)
+            save_resume(fleet_dir, held, handles, file_handles)
         finally:
             signal.signal(signal.SIGTERM, before)
             if any(stopping):  # end as a stopped process does: a normal exit waits for downloads that may be stuck

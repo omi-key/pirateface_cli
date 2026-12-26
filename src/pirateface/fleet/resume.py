@@ -1,8 +1,12 @@
 """Resume data for a clean Smart Seeding restart.
 
 libtorrent's resume data records which pieces are done, not each file's size or modification time. It is saved
-behind a list of those, taken before libtorrent checked the files, and used only while every file still matches."""
+behind a list of those, taken before libtorrent checked the files, and used only while every file still matches.
 
+A held torrent is named here by its infohash. The per-file torrent of a held file (fleet/per_file.py) is named by that
+file's manifest entry, and its record by the entry's (infohash, path): it reads the one file in the model's folder."""
+
+import contextlib
 import json
 import sys
 from pathlib import Path
@@ -12,22 +16,27 @@ import libtorrent as lt
 from pirateface import ui
 from pirateface._internal.atomic import write_bytes
 from pirateface.client import alerts
-from pirateface.fleet.store import RESUME_DIR, is_resume_data, torrent_dir
+from pirateface.fleet.store import RESUME_DIR, file_path, is_resume_data, torrent_dir
 
 _COMPLETE = (lt.torrent_status.seeding, lt.torrent_status.finished)
 _MIN_CAP = 8 * 1024 * 1024
 _UNSURE = "unsure"  # in place of a file's size and time: equal to no file on disk
-_expected = {}  # (fleet dir, infohash) -> the files as they were before libtorrent checked them, or once it had fetched them
+_expected = {}  # (fleet dir, infohash or (infohash, path)) -> the files as they were before libtorrent checked them, or once it had fetched them
 
 
-def expect(fleet_dir, infohash, ti):
+def _record_key(torrent):
+    return torrent if isinstance(torrent, str) else (torrent.infohash, torrent.path)
+
+
+def expect(fleet_dir, torrent, ti):
     """Record the files as they are now. Call it before libtorrent checks them, so a later change shows."""
-    _expected[fleet_dir, infohash] = _snapshot(fleet_dir, infohash, ti)
+    _expected[fleet_dir, _record_key(torrent)] = _snapshot(fleet_dir, torrent, ti)
 
 
-def forget(fleet_dir, infohash):
-    """Drop the record of a torrent that left the session, or whose check may begin before a new one is taken."""
-    _expected.pop((fleet_dir, infohash), None)
+def forget(fleet_dir, key):
+    """Drop the record of a torrent that left the session, or whose check may begin before a new one is taken.
+    key: its infohash, or the (infohash, path) of a per-file torrent."""
+    _expected.pop((fleet_dir, key), None)
 
 
 def expect_fetched(fleet_dir, infohash, ti, fetched=(), unsure=()):
@@ -57,68 +66,74 @@ def _name(fs, i):
     return Path(fs.file_path(i)).as_posix()
 
 
-def save_resume(fleet_dir, held, handles):
-    """Write resume data for every complete held torrent whose files did not change since they were checked."""
-    infohashes = {entry.infohash for entry in held.entries if not entry.partial} & handles.keys()
+def save_resume(fleet_dir, held, handles, file_handles=None):
+    """Write resume data for every complete held torrent whose files did not change since they were checked, and for
+    the per-file torrents (file_handles) of complete held files."""
+    file_handles = file_handles or {}
+    whole = {(entry.infohash, entry.path): entry for entry in held.entries if not entry.partial}
+    torrents = [(infohash, handles[infohash]) for infohash in {infohash for infohash, _ in whole} & handles.keys()]
+    torrents += [(entry, file_handles[key]) for key, entry in whole.items() if key in file_handles]
     saved, failures = 0, []
-    for infohash in infohashes:
+    for torrent, handle in torrents:
         try:
-            saved += _save_one(fleet_dir, infohash, handles[infohash])
+            saved += _save_one(fleet_dir, torrent, handle)
         except Exception as e:
-            failures.append(f"[pirateface] smart-seed: no resume data for {infohash}: {e}")
+            failures.append(f"[pirateface] smart-seed: no resume data for {_path(fleet_dir, torrent).stem}: {e}")
 
     def report():
         for line in failures:
             print(line, file=sys.stderr)
         print(
-            f"[pirateface] smart-seed: saved resume data for {saved} of {len(infohashes)} held torrents; "
+            f"[pirateface] smart-seed: saved resume data for {saved} of {len(torrents)} held torrents; "
             "the next start checks any others",
             flush=True,
         )
 
-    if infohashes:
+    if torrents:
         ui.briefly(report)
     return saved
 
 
-def _save_one(fleet_dir, infohash, handle):
-    files = _expected.get((fleet_dir, infohash))
-    with handle.lock:  # hash_trees may be saving resume data of the same torrent, to add it again
+def _save_one(fleet_dir, torrent, handle):
+    files = _expected.get((fleet_dir, _record_key(torrent)))
+    # hash_trees may be saving resume data of the same torrent, to add it again. It never touches a per-file one,
+    # whose handle is libtorrent's own.
+    with handle.lock if isinstance(torrent, str) else contextlib.nullcontext():
         if files is None or handle.status().state not in _COMPLETE:
             return False
         ti = handle.torrent_file()
         blob = alerts.resume_data(handle, flags=int(lt.save_resume_flags_t.flush_disk_cache))
-    if not blob or _snapshot(fleet_dir, infohash, ti) != files:
+    if not blob or _snapshot(fleet_dir, torrent, ti) != files:
         return False
     data = json.dumps(files).encode() + b"\n" + blob
     if len(data) > _cap(ti):
         raise ValueError(f"{len(data)} bytes is over the {_cap(ti)} byte limit")
     # 0600: the trackers can include this account's own announce URL.
-    write_bytes(_path(fleet_dir, infohash), data, mode=0o600)
+    write_bytes(_path(fleet_dir, torrent), data, mode=0o600)
     return True
 
 
-def prepare(atp, fleet_dir, infohash):
+def prepare(atp, fleet_dir, torrent):
     """(the params to add a held torrent with, whether saved resume data spares its files the check)."""
     if atp.ti is None:
-        forget(fleet_dir, infohash)
+        forget(fleet_dir, _record_key(torrent))
         return atp, False
-    if resumed := attach_resume(atp, fleet_dir, infohash):
+    if resumed := attach_resume(atp, fleet_dir, torrent):
         return resumed, True
-    expect(fleet_dir, infohash, atp.ti)
+    expect(fleet_dir, torrent, atp.ti)
     return atp, False
 
 
-def attach_resume(atp, fleet_dir, infohash):
+def attach_resume(atp, fleet_dir, torrent):
     """The params to add when saved resume data still matches the files, else None. They are read_resume_data's own
     object, so its hash trees stay with the piece list: without them one bad byte fails every piece."""
-    path = _path(fleet_dir, infohash)
+    path = _path(fleet_dir, torrent)
     try:
         if path.stat().st_size > _cap(atp.ti):
             return None
         head, _, blob = path.read_bytes().partition(b"\n")
         files = json.loads(head)
-        if files != _snapshot(fleet_dir, infohash, atp.ti):
+        if files != _snapshot(fleet_dir, torrent, atp.ti):
             return None
         parsed = lt.read_resume_data(blob)
         if str(parsed.info_hashes.get_best()) != str(atp.ti.info_hashes().get_best()):
@@ -126,7 +141,8 @@ def attach_resume(atp, fleet_dir, infohash):
     except Exception:  # missing or damaged: the files are checked instead
         return None
     parsed.ti, parsed.save_path, parsed.flags, parsed.trackers = atp.ti, atp.save_path, atp.flags, list(atp.trackers)
-    _expected[fleet_dir, infohash] = files
+    parsed.renamed_files = atp.renamed_files  # where a per-file torrent finds its file
+    _expected[fleet_dir, _record_key(torrent)] = files
     return parsed
 
 
@@ -136,13 +152,16 @@ def prune_resume(fleet_dir, held):
     if folder.is_symlink():  # what is behind it is the user's
         return
     keep = {_path(fleet_dir, entry.infohash) for entry in held.entries}
+    keep |= {_path(fleet_dir, entry) for entry in held.entries if not entry.partial}
     for path in folder.glob("*"):
         if path not in keep and is_resume_data(fleet_dir, path):
             path.unlink(missing_ok=True)
 
 
-def _path(fleet_dir, infohash):
-    return fleet_dir / RESUME_DIR / f"{infohash}.resume"
+def _path(fleet_dir, torrent):
+    """A per-file torrent's is named by the pieces root: one is open per root, whichever held copy it reads."""
+    name = torrent if isinstance(torrent, str) else f"{torrent.file_root}.file"
+    return fleet_dir / RESUME_DIR / f"{name}.resume"
 
 
 def _cap(ti):
@@ -150,11 +169,16 @@ def _cap(ti):
     return max(_MIN_CAP, ti.total_size() // 100)
 
 
-def _snapshot(fleet_dir, infohash, ti):
-    """{path: [size, mtime] or None} of every torrent file and libtorrent's part file."""
-    root, fs = torrent_dir(fleet_dir, infohash), ti.files()
+def _snapshot(fleet_dir, torrent, ti):
+    """{path: [size, mtime] or None} of every torrent file and libtorrent's part file. Of a per-file torrent: the held
+    file it reads, by its path in the Smart Seeding directory, so that another copy of the file is not taken for it."""
+    if isinstance(torrent, str):
+        root, fs = torrent_dir(fleet_dir, torrent), ti.files()
+        paths = [root / fs.file_path(i) for i in range(fs.num_files())] + list(root.glob(".*.parts"))
+    else:
+        root, paths = Path(fleet_dir), [file_path(fleet_dir, torrent)]
     files = {}
-    for path in [root / fs.file_path(i) for i in range(fs.num_files())] + list(root.glob(".*.parts")):
+    for path in paths:
         try:
             st = path.stat()
             record = [st.st_size, st.st_mtime_ns]

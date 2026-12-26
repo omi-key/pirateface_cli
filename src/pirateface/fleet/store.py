@@ -208,7 +208,8 @@ def file_path(fleet_dir, entry):
 # .kept: the second name fleet/qbittorrent.py gives it while qBittorrent removes and re-adds the torrent
 _LIBTORRENT_PART_FILE = re.compile(r"\.[0-9a-f]{40,64}\.parts(\.kept)?")
 _MANIFEST_TEMP = re.compile(r"\.[0-9a-f]{32}\.part")  # write_bytes' temp file, here for the manifest
-_RESUME_FILE = re.compile(r"([0-9a-f]{40}|[0-9a-f]{64})\.resume|" + _MANIFEST_TEMP.pattern)
+# <infohash>.resume, or <pieces root>.file.resume of a per-file torrent
+_RESUME_FILE = re.compile(r"([0-9a-f]{40}|[0-9a-f]{64}(\.file)?)\.resume|" + _MANIFEST_TEMP.pattern)
 
 
 def is_resume_data(fleet_dir, path):

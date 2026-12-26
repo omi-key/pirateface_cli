@@ -11,6 +11,7 @@ import libtorrent as lt
 
 from pirateface.client.api import transport as api_transport
 from pirateface.fleet import per_file, runner
+from pirateface.fleet.rates import RateSnapshot
 from pirateface.fleet.store import HeldFile, Store
 
 V1 = "a" * 40
@@ -56,6 +57,7 @@ class SyncTests(unittest.TestCase):
             mock.patch.object(per_file, "_verified", return_value=True),
             mock.patch.object(per_file, "_load", return_value=object()),
             mock.patch.object(per_file, "_params", return_value=object()),
+            mock.patch.object(per_file, "prepare", side_effect=lambda atp, *_: (atp, False)),
             mock.patch.object(per_file, "_get_session"),
             mock.patch.object(api_transport, "_down_until", 0.0),
         ]
@@ -141,12 +143,12 @@ class LeaveTests(unittest.TestCase):
         session.remove_torrent.side_effect = RuntimeError("invalid torrent handle used")
         file_handles = {(V1, "x.bin"): object()}
         with mock.patch.object(per_file, "_get_session", return_value=session):
-            per_file.leave((V1, "x.bin"), file_handles)
+            per_file.leave((V1, "x.bin"), Path("/fleet"), file_handles)
         self.assertEqual(file_handles, {})
 
     def test_unknown_key_is_ignored(self):
         with mock.patch.object(per_file, "_get_session") as session:
-            per_file.leave((V1, "x.bin"), {})
+            per_file.leave((V1, "x.bin"), Path("/fleet"), {})
         session.assert_not_called()
 
 
@@ -163,7 +165,7 @@ class EvictTests(unittest.TestCase):
             held.entries = [entry]
             seen = []
 
-            def leave(key, file_handles):
+            def leave(key, _fleet_dir, file_handles):
                 seen.append((key, path.exists()))
                 file_handles.pop(key, None)
 
@@ -173,6 +175,24 @@ class EvictTests(unittest.TestCase):
                 runner._evict(entry, fleet, held, client)
             self.assertEqual(seen, [((V1, "x.bin"), True)])
             self.assertFalse(path.exists())
+
+
+class RateTests(unittest.TestCase):
+    def test_upload_through_the_per_file_torrent_counts_for_the_file(self):
+        gone = mock.Mock()
+        gone.status.side_effect = RuntimeError("invalid torrent handle used")
+        ti = SimpleNamespace(
+            files=lambda: SimpleNamespace(num_files=lambda: 1, file_path=lambda _i: "x.bin", file_size=lambda _i: 4)
+        )
+        model = SimpleNamespace(
+            status=lambda: SimpleNamespace(upload_rate=10, download_rate=0),
+            torrent_file=lambda: ti,
+            file_progress=lambda _flags: [4],
+        )
+        per_file_handle = SimpleNamespace(status=lambda: SimpleNamespace(upload_rate=5))
+        snapshot = RateSnapshot({V1: model}, file_handles={(V1, "x.bin"): per_file_handle, (V1, "gone.bin"): gone})
+        rates, _progress, _download, _pending = snapshot([_held(size=4)])
+        self.assertEqual(rates, {(V1, "x.bin"): (15, 0)})
 
 
 class ParamsTests(unittest.TestCase):

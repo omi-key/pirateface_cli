@@ -1,5 +1,5 @@
 """Files recorded complete in the manifest also seed through their per-file torrent (/api/files/<root>), which every upload of the file shares.
-They are added and hash-checked once the model's torrent has verified the file."""
+They are added once the model's torrent has verified the file, and hash-checked unless saved resume data still matches it."""
 
 import contextlib
 import time
@@ -9,8 +9,9 @@ import libtorrent as lt
 from pirateface.client import api
 from pirateface.client.api import transport as api_transport
 from pirateface.client.files import _file_index, real_files
-from pirateface.client.torrent.session import _get_session
+from pirateface.client.torrent.session import _get_session, apply_torrent_flags
 from pirateface.config import MIN_FILE_BYTES
+from pirateface.fleet.resume import forget, prepare
 from pirateface.fleet.store import torrent_dir
 
 NOT_SHARED_FOR = 6 * 3600  # a file the site does not list, or lists for no other upload, is looked up again after this
@@ -28,6 +29,8 @@ def _verified(entry, handles):
         return False
     ti = h.torrent_file()
     i = _file_index(ti, entry.path)
+    if i is None:  # a torrent of one file in a folder keeps the folder in the name
+        i = _file_index(ti, f"{ti.name()}/{entry.path}")
     return i is not None and h.file_progress(lt.torrent_handle.piece_granularity)[i] == ti.files().file_size(i)
 
 
@@ -56,8 +59,9 @@ def _params(ti, entry, fleet_dir):
     atp.save_path = str(torrent_dir(fleet_dir, entry.infohash) / entry.torrent_name)
     atp.renamed_files = {real_files(ti.files())[0]: entry.path}  # the site may name the file differently
     # Never download: the file on disk belongs to the model's torrent too. No seed mode: the site's per-file
-    # torrents carry no piece layers, so only a hash check gives libtorrent the hashes downloaders ask for.
-    atp.flags |= lt.torrent_flags.upload_mode
+    # torrents carry no piece layers, so only a hash check, or resume data saved after one, gives libtorrent the
+    # hashes downloaders ask for. A torrent the session already has belongs to something else: leave() must not remove it.
+    atp.flags |= lt.torrent_flags.upload_mode | lt.torrent_flags.duplicate_is_error
     return atp
 
 
@@ -72,11 +76,15 @@ def _join(entry, fleet_dir, model_ti):
         _not_shared[key] = time.monotonic() + NOT_SHARED_FOR
         return None
     ti = _load(listed, entry)
-    return ti and _get_session().add_torrent(_params(ti, entry, fleet_dir))
+    if ti is None:
+        return None
+    atp, _resumed = prepare(_params(ti, entry, fleet_dir), fleet_dir, entry)
+    return _get_session().add_torrent(apply_torrent_flags(atp))
 
 
-def leave(key, file_handles):
+def leave(key, fleet_dir, file_handles):
     """Remove one per-file torrent from the session. Call it before deleting the file."""
+    forget(fleet_dir, key)
     h = file_handles.pop(key, None)
     if h is not None:
         with contextlib.suppress(RuntimeError):  # already removed from the session
@@ -88,7 +96,7 @@ def sync(entries, fleet_dir, handles, file_handles):
     for verified files. file_handles maps (infohash, path) to a handle."""
     complete = {(entry.infohash, entry.path): entry for entry in entries if _wanted(entry)}
     for key in set(file_handles) - set(complete):
-        leave(key, file_handles)
+        leave(key, fleet_dir, file_handles)
     joined_roots = {complete[key].file_root for key in file_handles}
     for key, entry in complete.items():
         if key in file_handles or entry.file_root in joined_roots:
