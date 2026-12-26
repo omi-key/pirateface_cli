@@ -8,6 +8,7 @@ import dataclasses
 import os
 import random
 import re
+import signal
 import sys
 import threading
 import time
@@ -28,6 +29,7 @@ from pirateface.fleet.live import shown
 from pirateface.fleet.node import node_id
 from pirateface.fleet.plan import PlanFile, PlanModel
 from pirateface.fleet.rates import RateSnapshot
+from pirateface.fleet.resume import forget, prepare, prune_resume, save_resume
 from pirateface.fleet.stats import reporting
 from pirateface.fleet.store import (
     STAGE,
@@ -112,6 +114,7 @@ class Session:
 
     def release(self, infohash):
         """Stop seeding a torrent nothing is held of."""
+        forget(self.fleet_dir, infohash)
         handle = self.handles.pop(infohash, None)
         if handle is not None:
             with contextlib.suppress(Exception):
@@ -262,7 +265,12 @@ def _run_locked(args, fleet_dir):
     name = getattr(args, "name", None)
     client = client_of(args, fleet_dir)
     handles = client.handles
-    with reporting(args.stats_dir, fleet_dir, handles) as stats, _builder(args, fleet_dir, held, handles) as builder:
+    with (
+        reporting(args.stats_dir, fleet_dir, handles) as stats,
+        # qBittorrent keeps its own, and goes on seeding when pf stops.
+        _saving_resume_data(fleet_dir, held, handles) if isinstance(client, Session) else contextlib.nullcontext(),
+        _builder(args, fleet_dir, held, handles) as builder,
+    ):
         try:
             if args.budget or args.unrecorded:  # a budget of 0 has no space for them to take
                 _handle_unrecorded(fleet_dir, held, args.unrecorded or "ask", builder and builder.keeper.lane)
@@ -274,7 +282,32 @@ def _run_locked(args, fleet_dir):
             _seed(args, fleet_dir, held, client, stats, node, name, builder)
 
 
+@contextlib.contextmanager
+def _saving_resume_data(fleet_dir, held, handles):
+    """Save resume data on every way out, SIGTERM included. Outside _builder, so a slow save never keeps a lease: that
+    goes back first, and a save that is killed only means the next start checks those files."""
+    stopping = []
+
+    def stop(signum, _frame):
+        stopping.append(signum)
+        if len(stopping) == 1:  # a repeat must not cut the save short
+            raise KeyboardInterrupt  # the way out that Ctrl-C takes
+
+    before = signal.signal(signal.SIGTERM, stop)
+    try:
+        yield
+    finally:
+        stopping.append(None)
+        try:
+            save_resume(fleet_dir, held, handles)
+        finally:
+            signal.signal(signal.SIGTERM, before)
+            if any(stopping):  # end as a stopped process does: a normal exit waits for downloads that may be stuck
+                os.kill(os.getpid(), signal.SIGTERM)
+
+
 def _seed(args, fleet_dir, held, client, stats, node, name, builder):
+    prune_resume(fleet_dir, held)
     client.resume(held)
     kept = [entry for entry in held.entries if not entry.partial]
     if kept:
@@ -451,6 +484,7 @@ def _apply(budget_bytes, current, fleet_dir, held, client, stats=None, reserve=0
         stats.begin_plan(len(decision.skipped))
     for entry in decision.evictions:
         _evict(entry, fleet_dir, held, client)
+    prune_resume(fleet_dir, held)
     if stats and decision.jobs:
         stats.phase("fetching")
     _count_stalls(_fetch_all(decision.jobs, held, client, stats, rejected))
@@ -554,10 +588,11 @@ def _handle_unrecorded(fleet_dir, held, mode, lane=None):
 
 
 def _resume_held(fleet_dir, held, handles):
-    """After a restart: add every held torrent back to the session so its files seed again. libtorrent checks
-    them in the background, outside any stall timer, and _demote_unverified acts on the result. A torrent the
-    site serves no .torrent for is added by magnet without waiting: once a peer sends its metadata, libtorrent
-    checks the files on disk and seeds what verifies."""
+    """After a restart: add every held torrent back to the session so its files seed again. One whose files all have
+    the size and modification time that saved resume data names is added from that, and its files are not read again.
+    libtorrent checks the others in the background, outside any stall timer, and _demote_unverified acts on the
+    result. A torrent the site serves no .torrent for is added by magnet without waiting: once a peer sends its
+    metadata, libtorrent checks the files on disk and seeds what verifies."""
     repos = {}
     for entry in held.entries:
         # An unfinished download is seeded too, as far as it goes.
@@ -567,6 +602,7 @@ def _resume_held(fleet_dir, held, handles):
         print(
             f"[pirateface] smart-seed: looking up {len(repos)} held torrent{'' if len(repos) == 1 else 's'}", flush=True
         )
+    trusted = 0
     for infohash, repo_id in repos.items():
         atp = _held_params(fleet_dir, infohash, repo_id)
         if atp is None:
@@ -579,7 +615,11 @@ def _resume_held(fleet_dir, held, handles):
                 f"[pirateface] smart-seed: {ui.printable(repo_id)}: its .torrent is not available, so its unfinished "
                 f"download keeps {size} of the budget, in {torrent_dir(fleet_dir, infohash)}"
             )
+        atp, resumed = prepare(atp, fleet_dir, infohash)
+        trusted += resumed
         handles[infohash] = hash_trees.add(atp)
+    if trusted:
+        print(f"[pirateface] smart-seed: re-added {trusted} of {len(repos)} held torrents from saved resume data")
 
 
 def _held_params(fleet_dir, infohash, repo_id, retrying=False):
@@ -611,8 +651,14 @@ def _add_missing_torrents(fleet_dir, held, handles):
         if infohash not in repos or not _without_metadata(handle):
             continue
         atp = _held_params(fleet_dir, infohash, repos[infohash], retrying=True)
-        if atp is not None and atp.ti is not None and hash_trees.add_metadata(handle, atp):
-            print(f"[pirateface] smart-seed: {ui.printable(repos[infohash])}: got its .torrent, checking its files")
+        if atp is None or atp.ti is None:
+            continue
+        atp, resumed = prepare(atp, fleet_dir, infohash)
+        if hash_trees.add_metadata(handle, atp):
+            then = "its files are unchanged" if resumed else "checking its files"
+            print(f"[pirateface] smart-seed: {ui.printable(repos[infohash])}: got its .torrent, {then}")
+        else:  # a peer sent the file list first, so the check may have begun before the files were recorded
+            forget(fleet_dir, infohash)
 
 
 def _without_metadata(handle):

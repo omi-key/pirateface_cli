@@ -16,7 +16,7 @@ from pirateface.client import alerts, api
 from pirateface.client.files import Unsafe, _file_index, files_in
 from pirateface.client.torrent.helpers import _pieces_for
 from pirateface.config import MIN_RATE_BPS
-from pirateface.fleet import hash_trees, store
+from pirateface.fleet import hash_trees, resume, store
 from pirateface.magnet import _CHECKING, watch_download
 
 _V1 = re.compile(r"[0-9a-f]{40}")
@@ -138,6 +138,10 @@ def _open_handle(model, fleet_dir, handles):
     if held is None:
         atp.save_path = str(store.torrent_dir(fleet_dir, model.infohash))
         atp.flags |= lt.torrent_flags.default_dont_download
+        if atp.ti is not None:
+            resume.expect(fleet_dir, model.infohash, atp.ti)
+        else:  # its files are checked once a peer sends the file list, without a record of them from before
+            resume.forget(fleet_dir, model.infohash)
         handles[model.infohash] = hash_trees.add(atp)
     h = handles[model.infohash]
     if learns:
@@ -295,6 +299,15 @@ def _stall_error(model, fleet_dir, h, ti, pairs, cause):
     return error
 
 
+def _arrived(h, indices):
+    """Those of these files that libtorrent has bytes of; all of them when it does not say."""
+    try:
+        progress = h.file_progress(lt.torrent_handle.piece_granularity)
+    except Exception:  # a handle mid-removal
+        return indices
+    return [i for i in indices if progress[i]]
+
+
 def _incomplete(cause, folder, states, checking):
     """The FetchError for a fetch that ended early, with the files already whole and the partials on disk.
     states: (plan file, bytes verified, whether it is whole). While its files are still being checked their bytes are
@@ -335,23 +348,29 @@ def _fetch_files(model, files, fleet_dir, handles, h, created, sharing, started)
     pairs = _match_plan_files(model, files, lambda path: _file_index(ti, path))
     started(ti.name(), [file for file, _ in pairs])
     indices, total = _prioritise(model, h, ti, pairs)
+    whole = False
     try:
-        yield from watch_download(
-            h,
-            ti,
-            indices,
-            total,
-            min_rate_bps=MIN_RATE_BPS,
-            min_rate_window=MIN_RATE_WINDOW,
-            deadline_seconds=DEADLINE_SECONDS,
-            sharing=sharing,
-        )
-    except GeneratorExit:  # the caller stops it here
-        _stop_wanting(h, ti)
-        raise
-    except (RuntimeError, TimeoutError) as e:
-        # A stall or an error mid-download: whatever is already whole stays on disk and is recorded, so
-        # the next attempt re-checks it instead of starting over.
-        raise _stall_error(model, fleet_dir, h, ti, pairs, e) from e
-    yield from _in_background(alerts.flush_to_disk, h)
+        try:
+            yield from watch_download(
+                h,
+                ti,
+                indices,
+                total,
+                min_rate_bps=MIN_RATE_BPS,
+                min_rate_window=MIN_RATE_WINDOW,
+                deadline_seconds=DEADLINE_SECONDS,
+                sharing=sharing,
+            )
+        except GeneratorExit:  # the caller stops it here
+            _stop_wanting(h, ti)
+            raise
+        except (RuntimeError, TimeoutError) as e:
+            # A stall or an error mid-download: whatever is already whole stays on disk and is recorded, so
+            # the next attempt re-checks it instead of starting over.
+            raise _stall_error(model, fleet_dir, h, ti, pairs, e) from e
+        yield from _in_background(alerts.flush_to_disk, h)
+        whole = True
+    finally:
+        got = {"fetched": indices} if whole else {"unsure": _arrived(h, indices)}
+        resume.expect_fetched(fleet_dir, model.infohash, ti, **got)
     return ti.name(), tuple(file for file, _ in pairs)

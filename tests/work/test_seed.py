@@ -1,10 +1,13 @@
 """pf work --seed, driven through run() with a scripted site: what is kept on disk and what is not. No network."""
 
 import base64
+import contextlib
 import hashlib
+import io
 import json
 import os
 import shutil
+import signal
 import tempfile
 import time
 import unittest
@@ -15,6 +18,7 @@ from unittest.mock import Mock, patch
 import libtorrent as lt
 
 from pirateface import cli
+from pirateface.client import alerts
 from pirateface.fleet import account, builder, hash_trees, heartbeat, store
 from pirateface.fleet import plan as smart_plan
 from pirateface.fleet import runner as fleet
@@ -41,6 +45,8 @@ class SeedWhatIsBuilt(unittest.TestCase):
                 time.sleep(0.01)
 
         self.session = listening_session({"listen_interfaces": "127.0.0.1:0", "enable_dht": False, "enable_lsd": False})
+        alerts.start_pump(self.session, False)  # it answers the save at each stop
+        self.addCleanup(alerts.stop_pump)
         for target, name, value in (
             (checkpoint, "STATE_FILE", root / "work-lease.json"),
             (user, "YES", True),
@@ -319,6 +325,42 @@ class SeedWhatIsBuilt(unittest.TestCase):
             self.smart_seed(Plan(MIB, 0, (), ()))
         self.assertTrue(self.asked[-1]["release"])
         self.assertIsNone(state.load(self.asked[0]["name"]))
+
+    def test_a_built_model_restarts_from_resume_data(self):
+        mask = lt.alert.category_t.storage_notification
+        for start in ("built", "restarted"):
+            self.session = lt.session({"listen_interfaces": "127.0.0.1:0", "enable_dht": False, "alert_mask": mask})
+            alerts.stop_pump()
+            alerts.start_pump(self.session, False)
+            seeding = Mock(side_effect=lambda *_args: self.seeding())
+            with patch.object(heartbeat, "send", seeding), contextlib.redirect_stdout(io.StringIO()) as out:
+                self.smart_seed(*[Plan(MIB, 0, (), ())] * 2, build=start == "built")  # built, then checked
+        self.assertIn("re-added 1 of 1 held torrents from saved resume data", out.getvalue())
+        self.assertEqual(self.held(), self.expected())
+
+    def seeding(self):
+        """Wait until libtorrent has checked what is held."""
+        end = time.monotonic() + 30
+        while not all(t.status().is_seeding for t in self.session.get_torrents()):
+            self.assertLess(time.monotonic(), end)
+            time.sleep(0.02)
+
+    @unittest.skipUnless(os.name == "posix", "SIGTERM ends the process on Windows")
+    def test_sigterm_during_a_build_gives_the_lease_back_before_the_save(self):
+        saves = []
+        self.addCleanup(signal.signal, signal.SIGTERM, signal.signal(signal.SIGTERM, lambda *_: saves.append("ended")))
+
+        def open_file(*_args):
+            os.kill(os.getpid(), signal.SIGTERM)
+
+        def save(*_args):
+            saves.append(self.asked[-1].get("release"))
+            os.kill(os.getpid(), signal.SIGTERM)  # a repeat does not cut the save short
+            saves.append("done")
+
+        with patch.object(hf_file, "Download", open_file), patch.object(fleet, "save_resume", save):
+            self.smart_seed(Plan(MIB, 0, (), ()))
+        self.assertEqual(saves, [True, "done", "ended"])
 
     def test_build_needs_a_key(self):
         with patch.object(fleet, "read_key", return_value=None), self.assertRaisesRegex(SystemExit, "--build needs"):

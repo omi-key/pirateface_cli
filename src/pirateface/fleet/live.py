@@ -5,7 +5,6 @@ import contextlib
 import math
 import os
 import shutil
-import signal
 import sys
 import threading
 import time
@@ -241,21 +240,9 @@ def shown(held, stats, redraw=True):
                 end()
                 print(f"[pirateface] smart-seed: stopped showing the status: {e}", file=sys.stderr)
 
-    def terminated(number, _frame):
-        last = threading.Thread(target=end, daemon=True)
-        last.start()
-        last.join(1)  # a terminal that takes no output (Ctrl-S, a lost connection) must not keep pf alive
-        signal.signal(number, signal.SIG_DFL)
-        os.kill(os.getpid(), number)
-
     terminal = Terminal(status).__enter__() if redraw else None
-    main = threading.current_thread() is threading.main_thread()
-    if ours := main and signal.getsignal(signal.SIGTERM) is signal.SIG_DFL:
-        signal.signal(signal.SIGTERM, terminated)
     threading.Thread(target=follow, daemon=True).start()
     try:
         yield
     finally:
-        end()
-        if ours:  # libtorrent may take its time to stop, and Python's handlers do not run meanwhile
-            signal.signal(signal.SIGTERM, signal.SIG_DFL)
+        ui.briefly(end)

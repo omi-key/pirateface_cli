@@ -73,6 +73,14 @@ def say(line, stream=None):
     stream.flush()
 
 
+def briefly(call):
+    """Run call, which prints while pf stops, for a second at most: a terminal that takes no output (Ctrl-S, a lost
+    connection) must not keep pf alive."""
+    last = threading.Thread(target=call, daemon=True)
+    last.start()
+    last.join(1)
+
+
 def note(label, text, stream=None):
     """One fact, on stderr by default. The label is dim; the text is plain."""
     stream = stream or sys.stderr  # looked up now: fleet/live.py puts its own in place after this module loads
