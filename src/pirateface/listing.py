@@ -13,7 +13,7 @@ import libtorrent as lt
 # Names Windows can't store: reserved device names (with any extension), <>:"\|?* and control
 # characters, and a trailing dot or space.
 # Win32 also reserves ISO-8859-1 superscripts COM¹–³ / LPT¹–³  # noqa: RUF003
-WINDOWS_RESERVED = re.compile(r"(CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|COM[0-9¹²³]|LPT[0-9¹²³])(\..*)?", re.IGNORECASE)
+WINDOWS_RESERVED = re.compile(r"(CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|COM[0-9¹²³]|LPT[0-9¹²³])( *\..*)?", re.IGNORECASE)
 WINDOWS_INVALID = re.compile(r'[<>:"\\|?*\x00-\x1f]|[. ]$')
 
 
@@ -24,6 +24,8 @@ def unsafe_path(rel, windows=True):
     for part in rel.split("/"):
         if part in ("", ".", "..") or "\\" in part:
             return f"{rel}: leaves its folder"
+        if "\x00" in part:
+            return f"{rel}: not a valid file name"
         if windows and (WINDOWS_RESERVED.fullmatch(part) or WINDOWS_INVALID.search(part)):
             return f"{rel}: not a valid file name on Windows"
     return None
@@ -49,6 +51,41 @@ def collisions(paths):
                 break
 
 
+def _symlinks(info):
+    """Symlink entries declared in v1 single-file, v1 multi-file, or BEP 52 file tree metadata."""
+    found = []
+    name = info.get(b"name")
+    root_label = name.decode(errors="replace") if isinstance(name, bytes) else "<torrent>"
+    attr = info.get(b"attr")
+    if isinstance(attr, bytes) and b"l" in attr:
+        found.append(f"{root_label}: a symlink")
+    files = info.get(b"files")
+    if isinstance(files, list):
+        for f in files:
+            if isinstance(f, dict) and isinstance(f.get(b"attr"), bytes) and b"l" in f[b"attr"]:
+                parts = f.get(b"path")
+                label = (
+                    "/".join(p.decode(errors="replace") for p in parts if isinstance(p, bytes))
+                    if isinstance(parts, list)
+                    else root_label
+                )
+                found.append(f"{label or root_label}: a symlink")
+    tree = info.get(b"file tree")
+    if isinstance(tree, dict):
+        stack = [((), tree)]
+        while stack:
+            prefix, node = stack.pop()
+            for key, val in node.items():
+                if not isinstance(key, bytes) or not isinstance(val, dict):
+                    continue
+                if key == b"":
+                    if isinstance(val.get(b"attr"), bytes) and b"l" in val[b"attr"]:
+                        found.append(f"{'/'.join(prefix) or root_label}: a symlink")
+                else:
+                    stack.append(((*prefix, key.decode(errors="replace")), val))
+    return list(dict.fromkeys(found))
+
+
 def info_problems(info, paths):
     """Why this torrent's info dict and its paths (see torrent.files_in) can't be written under a folder as-is,
     or []. Windows-only names are refused on Windows only: a listing that is already published stays usable
@@ -59,11 +96,7 @@ def info_problems(info, paths):
     paths = list(paths)  # read twice below, and by the caller's iterator otherwise
     problems = [why for p in paths if (why := unsafe_path(p, windows=windows))]
     problems += collisions(paths)
-    problems += [
-        "/".join(p.decode(errors="replace") for p in f[b"path"]) + ": a symlink"
-        for f in info.get(b"files") or []
-        if b"l" in f.get(b"attr", b"")
-    ]
+    problems += _symlinks(info)
     return problems
 
 
