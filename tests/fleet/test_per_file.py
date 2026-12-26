@@ -167,9 +167,10 @@ class EvictTests(unittest.TestCase):
                 seen.append((key, path.exists()))
                 file_handles.pop(key, None)
 
-            file_handles = {(V1, "x.bin"): object()}
+            client = runner.Session(fleet)
+            client.file_handles[V1, "x.bin"] = object()
             with mock.patch.object(per_file, "leave", side_effect=leave):
-                runner._evict(entry, fleet, held, {}, file_handles)
+                runner._evict(entry, fleet, held, client)
             self.assertEqual(seen, [((V1, "x.bin"), True)])
             self.assertFalse(path.exists())
 

@@ -1,34 +1,42 @@
 """Builds one job's hybrid torrent by streaming its files, and checks the result against the job."""
 
+import json
 import threading
 import time
 
 from pirateface import ui
-from pirateface._internal.folders import packing_name
-from pirateface._internal.skip import kept_files
-from pirateface.seed import hybrid, package
+from pirateface.config import (
+    MAX_SUBMIT_BYTES,
+    MAX_SUBMIT_FILES,
+    SUBMIT_OVERSIZE_MESSAGE,
+    TORRENT_OVERSIZE_MESSAGE,
+)
+from pirateface.seed import hybrid, user
+from pirateface.seed.plan import plan
 from pirateface.work import checkpoint, source
 from pirateface.work.errors import WorkError, WorkUnreachable
 from pirateface.work.renewal import Lease
 from pirateface.work.resumable_hash import ResumableSHA256
 
+# proofs.answer() uploads sibling hashes to /api/block-proofs in PART_BYTES parts and puts only
+# {"blockProofParts": n} or {"blockProofsError": reason} in the submission, never the hashes.
+# This bound covers either optional field plus its JSON separators.
+_PROOF_FIELDS_ALLOWANCE = 256
 
-def _portable(repo_id, files):
-    """The leased files whose paths a torrent may list, refusing the repo when any of them may not.
 
-    pf submit runs the same check on the folder it stages (package.unportable), so a name one path refuses
-    cannot be published by the other. pf work cannot fix a name the way the user could: it streams the
-    bytes from Hugging Face and never writes the file, so renaming would change what the torrent holds.
-
-    Refusing the whole repo beats dropping the offending file: the site's manifest for the job still names
-    every file, so a torrent built from a subset does not match it, and a torrent built with the path as
-    given is one some clients cannot write. The lease is released and the row comes back to the queue with
-    a reason, rather than failing at submit after the whole model has been streamed.
-    """
-    problems = package.unportable([f["path"] for f in files])
-    if problems:
-        raise WorkError(f"{repo_id}: the leased files have paths a torrent can't list: {'; '.join(problems[:3])}")
-    return files
+def _submission_size(job, files, torrent_size):
+    """Estimate the /api/work/complete JSON body from the leased file list, before hashing."""
+    manifest = [{"path": f["path"], "sha256": "0" * 64} for f in files]
+    manifest_bytes = len(json.dumps(manifest).encode())
+    # The fixed JSON around leaseId and the empty torrent, with the same JSON encoding site.request uses.
+    fixed = {
+        "leaseId": job["leaseId"],
+        "torrent": "",
+        "manifest": [],
+    }
+    fields_bytes = len(json.dumps(fixed).encode()) - 2  # [] is replaced by the real manifest JSON
+    base64_bytes = 4 * ((torrent_size + 2) // 3)
+    return base64_bytes + manifest_bytes + fields_bytes + _PROOF_FIELDS_ALLOWANCE
 
 
 def _piece_checkpoints():
@@ -98,7 +106,7 @@ def _lease(key, job, total, name, lease):
         # returns 0, instead of riding out the grace window before streaming.
         time.sleep(2)
         if lease.renew() == 0:
-            raise WorkUnreachable(f"could not reach the site to renew the lease for {job['repoId']}")
+            raise WorkUnreachable(f"could not reach the site to renew the lease for {job['repoId']}", status=0)
     lease.start()
     return lease
 
@@ -127,15 +135,28 @@ def build(
     *,
     saved=None,
     lease=None,
+    report=None,
     threads=1,
+    keep=None,
 ):
-    """Stream a job with piece checkpoints or file-boundary checkpoints."""
-    job = {**job, "files": _portable(job["repoId"], kept_files(job["files"]))}
-    if not job["files"]:
-        raise WorkError(f"{job['repoId']}: every leased file is excluded from the torrent; nothing to build")
+    """Stream a job with piece checkpoints or file-boundary checkpoints. keep: a keep.Keeper that also writes the
+    files to disk (pf work --seed)."""
     repo, revision = job["repoId"], job["revision"]
-    files = checkpoint.sorted_files(job["files"])
+    torrent_name, files = plan(repo, revision, job["files"])
+    job = {**job, "files": files}
     total = sum(f["size"] for f in files)
+    # The encoded length is exact when every multi-piece file has a known sha256, otherwise a lower
+    # bound. Refuse before any download only when the torrent is certain not to fit; a list at or
+    # under the limit is hashed, and the check after the build still runs.
+    torrent_size = hybrid.encoded_size(torrent_name, files, trackers) if trackers else None
+    if torrent_size is not None and user.torrent_oversize(torrent_size):
+        raise WorkError(f"{repo}: {TORRENT_OVERSIZE_MESSAGE}")
+    if len(files) > MAX_SUBMIT_FILES:
+        raise WorkError(
+            f"{repo}: the lease lists {len(files)} files, over the site's {MAX_SUBMIT_FILES}-file submission limit"
+        )
+    if torrent_size is not None and _submission_size(job, files, torrent_size) > MAX_SUBMIT_BYTES:
+        raise WorkError(f"{repo}: {SUBMIT_OVERSIZE_MESSAGE}")
     plen, have_proofs = hybrid.piece_length(total), blocks is not None
     done, partial = _saved_progress(saved, job, name, plen, have_proofs)
     if threads > 1 and partial:
@@ -150,19 +171,26 @@ def build(
         checkpoint.save_files(job, plen, have_proofs, done, name)
     _keep_blocks(blocks, done, partial, name, plen)
     lease = _lease(key, job, total, name, lease)
+    if keep is not None:
+        keep.prepare(torrent_name, files, done, partial)
     progress = ui.work_progress(total)
     rate_limiter = source.RateLimiter(max_download_rate) if max_download_rate is not None else None
     sums = {f["path"]: (f["sha256"], f["size"]) for f in done}
     # All streams contribute to the same lease heartbeat and progress bar.
     progress_lock = threading.Lock()
 
+    def note(n):
+        lease.note(n)
+        if report is not None:
+            report(lease.done, total)
+
     def on_read(n):
         with progress_lock:
-            lease.note(n)
+            note(n)
             progress.update(n)
 
     def on_reuse(n):
-        lease.note(n)
+        note(n)
         ui.work_reuse(progress, n)
 
     def on_end(path, digest, size):
@@ -213,14 +241,20 @@ def build(
             repo, revision, path, on_read, on_end, rate_limiter, offset, sha, sizes[path], connections=connections
         )
 
+    def kept(path):
+        stream = opener(path)
+        if keep is not None:
+            stream.sink = keep.writer(path, stream.size, sizes[path])
+        return stream
+
     try:
         if done or partial:
             print(f"    resuming: {len(done)} of {len(files)} files already hashed")
             on_reuse(sum(f["size"] for f in done) + (partial["offset"] if partial else 0))
         finished = {f["path"]: (f["size"], *map(bytes.fromhex, f["hashes"])) for f in done}
-        sources = [(f["path"].split("/"), lambda f=f: opener(f["path"])) for f in files]
+        sources = [(f["path"].split("/"), lambda f=f: kept(f["path"])) for f in files]
         data, v1, _v2 = hybrid.build_from(
-            packing_name(repo, revision),
+            torrent_name,
             sources,
             trackers,
             plen,
@@ -232,8 +266,7 @@ def build(
             threads=threads,
         )
     finally:
-        # The lease is stopped by the caller (the job loop) once proofs.answer() has run, so the
-        # heartbeat stays alive through the proof upload.
+        # The caller keeps the heartbeat alive through proof upload and submission.
         progress.close()
     lease.renew()  # the last renewal before the result is submitted
     manifest = _verify(files, sums, revision)

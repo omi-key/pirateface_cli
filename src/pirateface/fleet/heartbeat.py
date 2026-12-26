@@ -103,7 +103,7 @@ def payload(budget_bytes, entries, rates=None, download_bps=0, progress=None, pe
     torrents are active, plus the live transfer rates and per-file download progress when a rates snapshot
     was passed (defaults to 0 / [] when nothing is live yet, e.g. the startup beat). rates maps
     (infohash, path) to (upload_bps, download_bps); progress maps (infohash, path) to a float in [0.0, 1.0].
-    pending is the selected-but-still-downloading files the current plan names, each with .path, .file_root
+    pending is the files this cycle is downloading or still has queued, each with .path, .file_root
     and .infohash; held files win the dedup over them, and held files with no live progress report 1.0.
     node_id is this node's stable identity (fleet.node.node_id) and name the optional --name label; the
     site currently keys one row per account and ignores both, until it keys by (account, node_id) (#426).
@@ -129,11 +129,17 @@ def send(budget_bytes, entries, live=None, node_id=None, name=None):
     apart (#426). `live` is a callable entries -> (rates, progress, download_bps, pending); the startup beat
     passes nothing, so it reports 0 / [].
     Partials are not reported: they are not usable files yet.
+    A snapshot that raises is not an outage of the beat. The pledge and the held files are still posted,
+    with zero rates, the same body the startup beat sends. The /seed row is the heartbeat; dropping the
+    POST because one handle could not be read removes the node while seeding continues.
     Never raises: an unreachable site, a refused request, or a malformed body is an outage of the beat,
     not of the node."""
     entries = [entry for entry in entries if not entry.partial]
-    with contextlib.suppress(Exception):
+    try:
         rates, progress, download_bps, pending = live(entries) if live is not None else ({}, {}, 0, [])
+    except Exception:
+        rates, progress, download_bps, pending = {}, {}, 0, []
+    with contextlib.suppress(Exception):
         headers = {"Content-Type": "application/json"}
         key = read_key()
         if key:

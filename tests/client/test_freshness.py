@@ -11,6 +11,7 @@ import libtorrent as lt
 from pirateface import ui
 from pirateface.client import api, freshness, torrent
 from pirateface.client.torrent import handle, meta, state
+from tests.fleet.local_site import listening_session
 
 OLD = "a" * 40
 NEW = "b" * 40
@@ -34,7 +35,7 @@ def entry(revision=NEW, sha256="1" * 64, quants=1):
 
 
 class StaleWarning(unittest.TestCase):
-    def warned(self, torrent_files, listing_entry, current=(NEW, LISTED)):
+    def warned(self, torrent_files, listing_entry, current=(NEW, LISTED, None)):
         ui._announced.clear()
         with (
             mock.patch.object(api, "current_files", return_value=current),
@@ -72,10 +73,51 @@ class StaleWarning(unittest.TestCase):
 
     def test_a_long_list_is_cut_short(self):
         listed = {f"f{i:02}": (1, None) for i in range(freshness.SHOWN + 3)}
-        self.assertIn("and 3 more", self.warned({}, entry(OLD), (NEW, listed)))
+        self.assertIn("and 3 more", self.warned({}, entry(OLD), (NEW, listed, None)))
 
     def test_nothing_to_compare_with_says_nothing(self):
         self.assertEqual(self.warned(CURRENT, entry(OLD), None), "")
+
+    def test_a_newer_hugging_face_commit_is_named(self):
+        out = self.warned(CURRENT, entry(OLD), (OLD, LISTED, NEW))
+        self.assertEqual(
+            out,
+            f"org/model  the torrent holds revision {OLD[:12]}, and Hugging Face has a newer one, {NEW[:12]}",
+        )
+
+    def test_an_absent_hugging_face_commit_keeps_the_old_warning(self):
+        out = self.warned(CURRENT, entry(OLD), (NEW, LISTED, None))
+        self.assertEqual(out, "")
+        files = {p: n for p, n in CURRENT.items() if p != "generation_config.json"}
+        out = self.warned(files, entry(OLD), (NEW, LISTED, None))
+        self.assertIn(f"listed revision {NEW[:12]} (Pirate Face records the torrent at {OLD[:12]})", out)
+
+    def test_a_hugging_face_commit_equal_to_the_torrent_says_nothing(self):
+        self.assertEqual(self.warned(CURRENT, entry(OLD), (OLD, LISTED, OLD)), "")
+
+    def test_a_hugging_face_commit_equal_to_the_listed_revision_says_nothing(self):
+        self.assertEqual(self.warned(CURRENT, entry(NEW), (NEW, LISTED, NEW)), "")
+
+    def test_a_malformed_hugging_face_commit_keeps_the_old_warning(self):
+        for head in ("", "   ", 123, True, ["b" * 40], {"revision": NEW}):
+            with self.subTest(head=head):
+                self.assertEqual(self.warned(CURRENT, entry(OLD), (OLD, LISTED, head)), "")
+                out = self.warned(CURRENT | {"config.json": 2679}, entry(OLD), (OLD, LISTED, head))
+                self.assertIn(f"listed revision {OLD[:12]}", out)
+                self.assertIn("config.json  2,679 B in the torrent, 2,767 B listed", out)
+
+    def test_one_warning_when_the_torrent_differs_and_hugging_face_is_newer(self):
+        out = self.warned(CURRENT | {"config.json": 2679}, entry(OLD), (OLD, LISTED, NEW))
+        self.assertIn(f"the torrent holds revision {OLD[:12]}, and Hugging Face has a newer one, {NEW[:12]}", out)
+        self.assertIn("config.json  2,679 B in the torrent, 2,767 B listed", out)
+        self.assertEqual(out.count("the torrent holds revision"), 1)
+        self.assertNotIn("differs from listed revision", out)
+
+    def test_site_text_is_shown_as_one_printable_line(self):
+        head = "b" * 5 + "\n" + "b" * 34
+        out = self.warned(CURRENT, entry(OLD), (OLD, LISTED, head))
+        self.assertIn(f"and Hugging Face has a newer one, {head[:12]!r}", out)
+        self.assertNotIn("\n", out.split("and Hugging Face has a newer one, ", 1)[1])
 
 
 class CurrentFiles(unittest.TestCase):
@@ -85,7 +127,25 @@ class CurrentFiles(unittest.TestCase):
 
     def test_reads_the_revision_and_files(self):
         row = {"revision": NEW, "snapshot": {"files": [{"path": "config.json", "size": 2767, "sha256": None}]}}
-        self.assertEqual(self.answer({"modelRow": row}), (NEW, {"config.json": (2767, None)}))
+        self.assertEqual(self.answer({"modelRow": row}), (NEW, {"config.json": (2767, None)}, None))
+
+    def test_reads_the_hugging_face_commit(self):
+        row = {
+            "revision": OLD,
+            "hfHeadRevision": NEW,
+            "snapshot": {"files": [{"path": "config.json", "size": 2767, "sha256": None}]},
+        }
+        self.assertEqual(self.answer({"modelRow": row}), (OLD, {"config.json": (2767, None)}, NEW))
+
+    def test_a_malformed_hugging_face_commit_is_ignored(self):
+        for head in ("", "   ", 123, True, ["b" * 40], {"revision": NEW}):
+            with self.subTest(head=head):
+                row = {
+                    "revision": OLD,
+                    "hfHeadRevision": head,
+                    "snapshot": {"files": [{"path": "config.json", "size": 2767, "sha256": None}]},
+                }
+                self.assertEqual(self.answer({"modelRow": row}), (OLD, {"config.json": (2767, None)}, None))
 
     def test_an_answer_of_another_shape_is_none(self):
         for body in (None, [], {}, {"modelRow": None}, {"modelRow": {"snapshot": {"files": [1]}}}):
@@ -129,10 +189,21 @@ class InTheBackground(unittest.TestCase):
         ti = lt.torrent_info(data)
         v1 = str(ti.info_hashes().v1)
         cache = Path(tmp.name) / "cache"
+        self.cache = cache
+        self.v1 = v1
         (cache / "torrents").mkdir(parents=True)
         (cache / "torrents" / f"{v1}.torrent").write_bytes(data)  # the .torrent the site would send
+
+        def cleanup_staging():
+            try:
+                from pirateface.client.torrent import staging
+            except ImportError:
+                return
+            staging.cleanup(cache)
+
+        self.addCleanup(cleanup_staging)
         found = api.SiteAnswer(api.Status.FOUND, entry(OLD) | {"magnet": lt.make_magnet_uri(ti), "infohash": v1})
-        self.session = lt.session(
+        self.session = listening_session(
             {
                 "listen_interfaces": "127.0.0.1:0",
                 "enable_dht": False,
@@ -165,7 +236,7 @@ class InTheBackground(unittest.TestCase):
         def slow(_repo_id):
             go.wait(10)
             answered.set()
-            return NEW, LISTED
+            return NEW, LISTED, None
 
         with mock.patch.object(api, "current_files", side_effect=slow), mock.patch.object(ui, "notes") as notes:
             files = torrent.swarm_files("org/model")  # _handle, under the repo's _setup_lock, as a download is
@@ -180,7 +251,7 @@ class InTheBackground(unittest.TestCase):
 
         def slow(_repo_id):
             go.wait(10)
-            return NEW, LISTED
+            return NEW, LISTED, None
 
         with mock.patch.object(api, "current_files", side_effect=slow), mock.patch.object(ui, "notes") as notes:
             torrent.swarm_files("org/model")
@@ -191,6 +262,21 @@ class InTheBackground(unittest.TestCase):
         self.assertEqual(rows[0][0], "stale")
         self.assertIn(f"listed revision {NEW[:12]} (Pirate Face records the torrent at {OLD[:12]})", rows[0][1])
         self.assertIn(("", "generation_config.json  not in the torrent"), rows)
+
+    def test_handle_stages_downloads_under_process_dir(self):
+        with (
+            mock.patch.object(api, "current_files", return_value=None),
+            mock.patch.object(ui, "notes") as notes,
+        ):
+            torrent.swarm_files("org/model")
+            freshness._wait_for_checks(10)
+        notes.assert_not_called()
+        with state._lock:
+            h = state._handles["org/model"]
+        save_path = Path(h.status().save_path)
+        self.assertEqual(save_path.name, self.v1)
+        self.assertEqual(save_path.parent.parent, self.cache.resolve() / "downloads")
+        self.assertRegex(save_path.parent.name, r"^stage-[0-9a-f]{32}$", f"staged under {save_path}")
 
     def test_a_check_that_raises_prints_nothing(self):
         with (
