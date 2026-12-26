@@ -6,6 +6,7 @@ import time
 
 import libtorrent as lt
 
+from pirateface import ui
 from pirateface.client import api
 from pirateface.client.api import transport as api_transport
 from pirateface.client.files import _file_index, real_files
@@ -79,12 +80,17 @@ def _join(entry, fleet_dir, model_ti):
     if ti is None:
         return None
     atp, _resumed = prepare(_params(ti, entry, fleet_dir), fleet_dir, entry)
-    return _get_session().add_torrent(apply_torrent_flags(atp))
+    try:
+        return _get_session().add_torrent(apply_torrent_flags(atp))
+    except BaseException:  # not in file_handles, so leave() would never drop its record
+        forget(fleet_dir, key)
+        raise
 
 
 def leave(key, fleet_dir, file_handles):
     """Remove one per-file torrent from the session. Call it before deleting the file."""
     forget(fleet_dir, key)
+    _not_shared.pop(key, None)
     h = file_handles.pop(key, None)
     if h is not None:
         with contextlib.suppress(RuntimeError):  # already removed from the session
@@ -104,7 +110,8 @@ def sync(entries, fleet_dir, handles, file_handles):
         try:
             h = _verified(entry, handles) and _join(entry, fleet_dir, handles[entry.infohash].torrent_file())
         except (OSError, RuntimeError, ValueError, KeyError, TypeError) as e:
-            print(f"[pirateface] smart-seed: {entry.repo_id} {entry.path}: per-file swarm not joined: {e}")
+            what = f"{ui.printable(entry.repo_id)} {ui.printable(entry.path)}"
+            print(f"[pirateface] smart-seed: {what}: per-file swarm not joined: {e}")
             continue
         if h:
             file_handles[key] = h

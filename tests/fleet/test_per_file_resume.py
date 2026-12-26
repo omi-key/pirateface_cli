@@ -308,6 +308,7 @@ class PerFileResumeTests(unittest.TestCase):
             self.client.seed_files(self.held)
         self.assertEqual(self.client.file_handles, {})
         self.assertTrue(mine.is_valid())
+        self.assertNotIn((self.fleet, self.key), resume._expected)
 
 
 @unittest.skipUnless(os.name == "posix", "SIGTERM ends the process on Windows")
