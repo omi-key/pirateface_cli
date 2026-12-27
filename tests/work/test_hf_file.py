@@ -24,6 +24,7 @@ from pirateface import config, ui
 from pirateface.seed import hub
 from pirateface.work import hf_file, source
 from pirateface.work.errors import WorkError, WorkUnreachable
+from pirateface.work.runner import jobs
 
 DATA = bytes(range(256)) * 160  # 40,960 bytes
 LINE = "The download from Hugging Face is stuck, trying another way"
@@ -471,6 +472,160 @@ class XetFirst(HuggingFace):
             with change:
                 self.assertEqual(self.read(), "")
         self.assertEqual((self.xet.reads, len(self.cdn.seen)), ([], 2))
+
+
+class CodedError(OSError):
+    def __init__(self, code):
+        super().__init__("coded error")
+        self.code = code
+
+
+class StopProcessing(Exception):
+    pass
+
+
+class TreeList(HuggingFace):
+    def listed(self, items):
+        """List the files with hub._get answering one page, and return that mock."""
+        get = mock.Mock(return_value=(None, items))
+        with mock.patch.object(hub, "_get", get):
+            hf_file.list_xet_files("org/model", "main")
+        return get
+
+    def cache_file(self, digest="d1", size=None):
+        size = len(DATA) if size is None else size
+        self.listed([{"type": "file", "path": "f", "size": size, "xetHash": digest}])
+        hf_file._xet.resting_until = 0.0
+
+    def test_the_list_is_cached_from_every_page_and_read_from_xet_without_asking(self):
+        next_url = f"{self.address}/api/models/org/model/tree/main?recursive=true&cursor=next"
+        pages = [
+            (
+                f'<{next_url}>; rel="next"',
+                [
+                    {"type": "directory", "path": "d"},
+                    {"type": "file", "path": "f", "size": len(DATA), "xetHash": "d1"},
+                ],
+            ),
+            (
+                None,
+                [
+                    {"type": "file", "path": "other.bin", "size": 5, "xetHash": "d2"},
+                    {"type": "file", "path": "plain.bin", "size": 7},
+                ],
+            ),
+        ]
+        seen = []
+
+        def get(url):
+            seen.append(url)
+            return pages[len(seen) - 1]
+
+        with mock.patch.object(hub, "_get", side_effect=get):
+            hf_file.list_xet_files("org/model", "main")
+        first = f"{self.address}/api/models/org/model/tree/main?recursive=true"
+        self.assertEqual(seen, [first, next_url])
+        auth_url = f"{self.address}/api/models/org/model/xet-read-token/main"
+        self.assertEqual(
+            hf_file._xet.files,
+            {
+                (hf_file.file_url("org/model", "main", "f"), len(DATA)): ("d1", auth_url, hub.headers()),
+                (hf_file.file_url("org/model", "main", "other.bin"), 5): ("d2", auth_url, hub.headers()),
+            },
+        )
+        self.hub.seen.clear()
+        self.assertEqual(self.read(), "")
+        self.assertEqual(self.hub.seen, [])
+        self.assertEqual(self.xet.reads, [(("d1", len(DATA)), 0, len(DATA))])
+        self.assertEqual(self.xet.tokens, [(auth_url, "Bearer secret")])
+
+    def test_a_bad_list_fails_open_and_the_file_is_asked_for(self):
+        cases = (
+            ("tree error", mock.Mock(side_effect=OSError("down"))),
+            ("response is not a list", mock.Mock(return_value=(None, {"files": []}))),
+            ("malformed entry", mock.Mock(return_value=(None, [None]))),
+            ("entry without xetHash", mock.Mock(return_value=(None, [{"type": "file", "path": "f", "size": 8}]))),
+        )
+        for name, get in cases:
+            with self.subTest(name), mock.patch.object(hub, "_get", get):
+                self.hub.seen.clear()
+                self.xet.reads.clear()
+                hf_file.list_xet_files("org/model", "main")
+                self.assertEqual(hf_file._xet.files, {})
+                self.assertEqual(self.read(), "")
+                self.assertEqual([path for path, _range, _token in self.hub.seen], ["/org/model/resolve/main/f"])
+                self.assertEqual(self.xet.reads, [])
+
+    def test_a_listed_size_that_differs_from_the_lease_is_not_used(self):
+        self.cache_file(size=len(DATA) + 1)
+        self.assertEqual(set(hf_file._xet.files), {(hf_file.file_url("org/model", "main", "f"), len(DATA) + 1)})
+        self.hub.seen.clear()
+        self.assertEqual(self.read(), "")
+        self.assertEqual([path for path, _range, _token in self.hub.seen], ["/org/model/resolve/main/f"])
+        self.assertEqual(self.xet.reads, [])
+
+    def test_a_xet_failure_without_a_link_falls_back_to_the_plain_link(self):
+        self.cache_file()
+        self.xet.fails = ["stalls"]
+        now = time.monotonic()
+        self.assertEqual(self.read().count(LINE), 1)
+        self.assertGreater(hf_file._xet.resting_until, now)
+        self.assertEqual(self.xet.aborted, 1)
+        self.assertEqual([path for path, _range, _token in self.hub.seen], ["/org/model/resolve/main/f"])
+        self.assertEqual(self.ranges(self.cdn), ["bytes=10000-40959"])
+
+    def test_a_xet_wait_without_a_link_falls_back_to_the_plain_link(self):
+        self.cache_file()
+        now = time.monotonic()
+        with mock.patch.object(hf_file._xet, "read", side_effect=CodedError(503)):
+            self.assertEqual(self.read().count(LINE), 1)
+        self.assertGreater(hf_file._xet.resting_until, now)
+        self.assertEqual(self.xet.reads, [])
+        self.assertEqual([path for path, _range, _token in self.hub.seen], ["/org/model/resolve/main/f"])
+        self.assertEqual(self.ranges(self.cdn), [None])
+
+    def test_xet_turned_off_skips_the_list_and_asks_for_the_link(self):
+        self.in_xet()
+        with mock.patch.dict(os.environ, HF_HUB_DISABLE_XET="1"), mock.patch.object(hub, "tree") as tree:
+            hf_file.list_xet_files("org/model", "main")
+            tree.assert_not_called()
+            self.assertEqual(hf_file._xet.files, {})
+            self.hub.seen.clear()
+            self.assertEqual(self.read(), "")
+        self.assertEqual([path for path, _range, _token in self.hub.seen], ["/org/model/resolve/main/f"])
+        self.assertEqual(self.xet.reads, [])
+
+
+class ProcessJobTreeList(unittest.TestCase):
+    def run_job(self, files, done):
+        job = {"leaseId": "lease", "repoId": "org/model", "revision": "abc", "files": files}
+        lane = SimpleNamespace(publish=mock.Mock())
+        with (
+            mock.patch.object(jobs.control, "current", SimpleNamespace(get=lambda: lane)),
+            mock.patch.object(jobs, "_prepare_job", return_value=(job, sum(f["size"] for f in files))),
+            mock.patch.object(jobs, "_ensure_public_repo", return_value=[]),
+            mock.patch.object(jobs.checkpoint, "load_progress", return_value=(done, None)),
+            mock.patch.object(jobs.hf_file, "list_xet_files") as list_files,
+            mock.patch.object(jobs, "_build_and_submit", side_effect=StopProcessing),
+            self.assertRaises(StopProcessing),
+        ):
+            jobs._process_job(job, "key", [], "lane")
+        return list_files
+
+    def test_the_file_list_is_read_when_more_than_one_file_is_left(self):
+        list_files = self.run_job([{"path": "a", "size": 1}, {"path": "b", "size": 2}], [])
+        list_files.assert_called_once_with("org/model", "abc")
+
+    def test_the_file_list_is_not_read_when_at_most_one_file_is_left(self):
+        files = [{"path": "a", "size": 1}, {"path": "b", "size": 2}]
+        for job_files, done in (
+            (files, [{"path": "a", "size": 1}]),
+            (files, [{"path": "a", "size": 1}, {"path": "b", "size": 2}]),
+            (files[:1], []),
+        ):
+            with self.subTest(files=job_files, done=done):
+                list_files = self.run_job(job_files, done)
+                list_files.assert_not_called()
 
 
 if __name__ == "__main__":
